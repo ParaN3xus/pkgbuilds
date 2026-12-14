@@ -21,6 +21,8 @@ runs:
         BASE: ${{ inputs.base }}
       run: |
         set -eu
+        # The workspace is owned by the build user; root still has to read it.
+        git config --global --add safe.directory "$GITHUB_WORKSPACE"
         if [ "$(git rev-parse "$BASE")" = "$(git rev-parse HEAD)" ] ||
            git diff --name-only "$BASE" HEAD -- ilspy | grep -q .; then
           su builder -c '
@@ -55,6 +57,7 @@ runs:
         GH_TOKEN: ${{ github.token }}
       run: |
         set -eu
+        git config --global --add safe.directory "$GITHUB_WORKSPACE"
         mkdir -p "$PREK_HOME"
         chown -R builder: "$PREK_HOME"
         if [ "$(git rev-parse "$BASE")" = "$(git rev-parse HEAD)" ]; then
