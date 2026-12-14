@@ -15,13 +15,31 @@ repos:
         # sudo when something is actually missing, so a local run with the
         # dependencies already installed never prompts; CI grants the build user
         # passwordless `sudo pacman` for the case where they are not.
-        args: ["--ignore", "PB901,PB306", "--makepkg-arg=-s"]
+        #
+        # Built-package rules ignored for this repo:
+        #   PB805/PB806/PB807/PB810: the packages ship upstream-built binaries
+        #     (.NET runtime, SkiaSharp, Tencent's Qt/Chromium, Qt plugins). Their
+        #     RELRO/PIE/lib-as-needed/unstripped state can't be fixed in the
+        #     PKGBUILD (wemeet also sets options=(!strip) on purpose).
+        #   PB814: depends-reachability is checked against pkglint's pacman DB
+        #     snapshot, which predates the dependencies earlier `makepkg -s`
+        #     runs in the same invocation install.
+        args:
+          [
+            "--ignore",
+            "PB901,PB306,PB805,PB806,PB807,PB810,PB814",
+            "--makepkg-arg=-s",
+          ]
   # shellcheck-py rather than koalaman's own hook: that one is a docker_image
   # hook, and CI runs the hooks inside a container, where there is no docker.
   - repo: https://github.com/shellcheck-py/shellcheck-py
     rev: a6564f5d57444e123433a5c9af733e3975c77229  # frozen: v0.11.0.1-1
     hooks:
       - id: shellcheck
+        # PKGBUILDs run under makepkg, not as standalone scripts: unquoted
+        # $CFLAGS/$LDFLAGS, `cd` in build() and find|xargs idioms are normal
+        # there. pkglint covers them; shellcheck stays on real *.sh files.
+        exclude: (^|/)PKGBUILD$
         args:
           [
             "--severity=style",

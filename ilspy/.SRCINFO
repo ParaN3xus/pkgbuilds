@@ -17,6 +17,7 @@ pkgbase = ilspy
 	depends = libsm
 	depends = wayland
 	depends = dbus
+	depends = hicolor-icon-theme
 	options = !lto
 	source = ilspy::git+https://github.com/icsharpcode/ILSpy.git#commit=c86190ef4e24f3137c13a9275316042842d2fada
 	source = gen-version.py
