@@ -1,12 +1,22 @@
-# One section per automatically tracked package. See
+# One section per package. See
 # https://nvchecker.readthedocs.io/en/latest/usage.html for every source.
-#
-# Only ilspy is tracked: wemeet-16k-page follows Tencent's CDN .deb by hand and
-# xwayland-satellite-pr452 pins a PR commit. Those two are listed in
-# MANUAL_PACKAGES in validate_configs.py instead of here.
 
 [ilspy]
 source = "github"
 github = "icsharpcode/ILSpy"
 use_latest_release = true
 prefix = "v"
+
+# wemeet-16k-page follows AUR's wemeet-bin; pkgreleaser.py copies the aarch64
+# version, URL md5 and checksum from its PKGBUILD.
+[wemeet-16k-page]
+source = "aur"
+aur = "wemeet-bin"
+strip_release = true
+
+# xwayland-satellite-pr452 tracks the PR #452 branch head commit.
+[xwayland-satellite-pr452]
+source = "git"
+git = "https://github.com/gimgiwer/xwayland-satellite.git"
+branch = "feature/compositor-scaling"
+use_commit = true

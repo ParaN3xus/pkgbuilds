@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 from typing import NamedTuple
+import urllib.request
 
 # AUR package name to upstream package name.
 ENTRY_TO_UPSTREAM: dict[str, str] = {
@@ -107,6 +108,105 @@ def resolve_revision(git_url: str, gitref: str) -> str | None:
     return refs.get(f"{gitref}^{{}}") or refs.get(gitref)
 
 
+WEMEET_AUR_PKGBUILD_URL = "https://aur.archlinux.org/cgit/aur.git/plain/PKGBUILD?h=wemeet-bin"
+
+
+def regenerate_srcinfo(dir_path: Path, srcinfo_path: Path) -> None:
+    with srcinfo_path.open(mode="w") as f:
+        subprocess.run(["makepkg", "--printsrcinfo"], stdout=f, check=True, cwd=dir_path)  # noqa: S603
+
+
+def pkgbuild_field(content: str, name: str) -> str:
+    match = re.search(rf"(?m)^{re.escape(name)}=(.+)$", content)
+    if not match:
+        msg = f"{name} not found in PKGBUILD"
+        raise RuntimeError(msg)
+    return match.group(1).strip().strip("'\"")
+
+
+def set_pkgbuild_field(content: str, name: str, value: str) -> str:
+    updated, count = re.subn(rf"(?m)^{re.escape(name)}=.+$", f"{name}={value}", content)
+    if count != 1:
+        msg = f"expected exactly one {name}= line, found {count}"
+        raise RuntimeError(msg)
+    return updated
+
+
+def process_wemeet_16k_page(
+    package: Package,
+    dir_path: Path,
+    pkgbuild_path: Path,
+    srcinfo_path: Path,
+    content: str,
+) -> None:
+    """Follow the aarch64 build of AUR's wemeet-bin; local patches stay ours."""
+    with urllib.request.urlopen(WEMEET_AUR_PKGBUILD_URL, timeout=60) as resp:
+        aur = resp.read().decode()
+
+    new_pkgver = pkgbuild_field(aur, "_pkgver_arm")
+    arm_md5 = pkgbuild_field(aur, "_arm_md5")
+    sums_match = re.search(r"(?m)^sha512sums_aarch64=\('([0-9a-f]+)'\)$", aur)
+    if not sums_match:
+        msg = "sha512sums_aarch64 not found in AUR wemeet-bin PKGBUILD"
+        raise RuntimeError(msg)
+    arm_sum = sums_match.group(1)
+
+    current_pkgver = pkgbuild_field(content, "pkgver")
+    if current_pkgver == new_pkgver:
+        return
+
+    updated = content
+    updated = set_pkgbuild_field(updated, "pkgver", new_pkgver)
+    updated = set_pkgbuild_field(updated, "_pkgver_arm", new_pkgver)
+    updated = set_pkgbuild_field(updated, "_arm_md5", arm_md5)
+    updated = set_pkgbuild_field(updated, "sha512sums_aarch64", f"('{arm_sum}')")
+    updated = re.sub(r"(?m)^pkgrel=.+$", "pkgrel=1", updated)
+
+    pkgbuild_path.write_text(updated)
+    regenerate_srcinfo(dir_path, srcinfo_path)
+    print(f"Bump {package.name} from {current_pkgver} to {new_pkgver}")
+
+
+def process_commit_pinned(
+    package: Package,
+    dir_path: Path,
+    pkgbuild_path: Path,
+    srcinfo_path: Path,
+    content: str,
+) -> None:
+    """Track the head commit of a branch (nvchecker git source, use_commit)."""
+    new_commit = package.version
+    if not re.fullmatch(r"[0-9a-f]{40}", new_commit):
+        msg = f"expected a full commit hash for {package.name}, got {new_commit!r}"
+        raise RuntimeError(msg)
+
+    current_commit = pkgbuild_field(content, "_commit").strip("'\"")
+    if current_commit == new_commit:
+        return
+
+    pkgver = pkgbuild_field(content, "pkgver")
+    rel_match = re.search(r"(?m)^pkgrel=(\d+)\.(\d+)$", content)
+    if not rel_match:
+        msg = f"unexpected pkgrel format for {package.name}"
+        raise RuntimeError(msg)
+    old_rel = rel_match.group(0).split("=", 1)[1]
+    new_rel = f"{int(rel_match.group(1)) + 1}.{rel_match.group(2)}"
+
+    updated = set_pkgbuild_field(content, "_commit", new_commit)
+    updated = re.sub(r"(?m)^pkgrel=.+$", f"pkgrel={new_rel}", updated)
+
+    pkgbuild_path.write_text(updated)
+    subprocess.run(["updpkgsums"], check=True, stdout=subprocess.DEVNULL, cwd=dir_path)  # noqa: S603
+    regenerate_srcinfo(dir_path, srcinfo_path)
+    print(f"Bump {package.name} from {pkgver}-{old_rel} to {pkgver}-{new_rel}")
+
+
+PACKAGE_UPDATERS = {
+    "wemeet-16k-page": process_wemeet_16k_page,
+    "xwayland-satellite-pr452": process_commit_pinned,
+}
+
+
 def process_package(package: Package) -> None:
     dir_path = Path(package.name)
     pkgbuild_path = dir_path / "PKGBUILD"
@@ -116,6 +216,11 @@ def process_package(package: Package) -> None:
     if not content:
         msg = f"Failed to read PKGBUILD for package {package.name}"
         raise RuntimeError(msg)
+
+    updater = PACKAGE_UPDATERS.get(package.name)
+    if updater is not None:
+        updater(package, dir_path, pkgbuild_path, srcinfo_path, content)
+        return
 
     match = re.search(r"(?m)^pkgver=(.+)$", content)
     if not match:
@@ -150,8 +255,7 @@ def process_package(package: Package) -> None:
         # TODO: Hint to the user if this is uninstalled it's from the 'pacman-contrib' package.
         subprocess.run(["updpkgsums"], check=True, stdout=subprocess.DEVNULL, cwd=dir_path)
 
-    with srcinfo_path.open(mode="w") as f:
-        subprocess.run(["makepkg", "--printsrcinfo"], stdout=f, check=True, cwd=dir_path)
+    regenerate_srcinfo(dir_path, srcinfo_path)
 
     print(f"Bump {package.name} from {current_version} to {package.version}")
 

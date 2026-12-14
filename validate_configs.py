@@ -15,13 +15,8 @@ NVCHECKER_NAME_MAP: dict[str, str] = {
     # "upstream-name": "python-upstream-name",
 }
 
-# Packages updated by hand, so they don't need an nvchecker entry:
-#   wemeet-16k-page           tracks Tencent's CDN .deb, no clean release feed
-#   xwayland-satellite-pr452  pins a PR commit on purpose
-MANUAL_PACKAGES: set[str] = {
-    "wemeet-16k-page",
-    "xwayland-satellite-pr452",
-}
+# Packages updated by hand, so they don't need an nvchecker entry.
+MANUAL_PACKAGES: set[str] = set()
 
 
 def find_packages() -> set[str]:

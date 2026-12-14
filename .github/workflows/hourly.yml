@@ -49,7 +49,7 @@ jobs:
           # pacman 7.1's download sandbox doesn't work inside the job container.
           sed -i 's/^DownloadUser/#DownloadUser/' /etc/pacman.conf
           grep -q '^DisableSandbox' /etc/pacman.conf || sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf
-          pacman -Syu --noconfirm --needed git github-cli pacman-contrib python-uv
+          pacman -Syu --noconfirm --needed git github-cli pacman-contrib python-uv curl
       - name: Checkout
         if: steps.pat.outputs.run == 'true'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -86,7 +86,7 @@ jobs:
               echo "::warning::Unexpected output: $MESSAGE"
               continue
             }
-            VERSION=$(echo "$MESSAGE" | grep -oP '\b[0-9]+\.[0-9]+\.[0-9]+$') || {
+            VERSION=$(echo "$MESSAGE" | grep -oP ' to \K[^ ]+$') || {
               echo "::warning::Could not extract version from: $MESSAGE"
               continue
             }
