@@ -1,0 +1,18 @@
+# Package directories hold only what the AUR needs: PKGBUILD, .SRCINFO,
+# README.md, and local source files referenced by PKGBUILD. makepkg drops
+# sources, clones and built packages next to the PKGBUILD.
+
+# makepkg build directories
+/*/pkg/
+/*/src/
+# built packages and logs
+/*/*.pkg.tar.*
+/*/*.log
+# downloaded upstream sources kept next to the PKGBUILD
+/wemeet-16k-page/*.deb
+/wemeet-16k-page/wemeet-wayland-cursor-fix-*.tar.gz
+/xwayland-satellite-pr452/xwayland-satellite-*.tar.gz
+# ilspy: local git clone of upstream (if present)
+/ilspy/ilspy/
+
+__pycache__/

@@ -1,0 +1,66 @@
+name: Tests
+
+on:
+  push:
+    branches:
+      - "master"
+      - "pkgreleaser/*"
+  pull_request:
+
+permissions: {}
+
+jobs:
+  presubmit:
+    name: Lint and build changed packages
+    runs-on: ubuntu-24.04-arm
+    if: ${{ github.ref_name != 'master' }}
+    # Arch Linux ARM (aarch64). All packages here are aarch64-only, so the
+    # usual x86_64 archlinux:base-devel container can't build them. The dated
+    # tag pins the image; bump it when convenient.
+    container: menci/archlinuxarm:base-devel-20261214.49227868819
+    steps:
+      - name: Install git and python
+        run: pacman -Syu --noconfirm --needed git python
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Resolve base
+        id: base
+        run: |
+          if git rev-parse --verify -q origin/master >/dev/null; then
+            echo "ref=origin/master" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=$(git rev-list --max-parents=0 HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Run prek
+        uses: $/.github/actions/prek
+        with:
+          base: ${{ steps.base.outputs.ref }}
+
+  postsubmit:
+    name: Lint and build merged packages
+    runs-on: ubuntu-24.04-arm
+    if: ${{ github.ref_name == 'master' }}
+    container: menci/archlinuxarm:base-devel-20261214.49227868819
+    steps:
+      - name: Install git and python
+        run: pacman -Syu --noconfirm --needed git python
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Resolve base
+        id: base
+        run: |
+          if git rev-parse --verify -q origin/master~1 >/dev/null; then
+            echo "ref=origin/master~1" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=$(git rev-list --max-parents=0 HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Run prek
+        uses: $/.github/actions/prek
+        with:
+          base: ${{ steps.base.outputs.ref }}

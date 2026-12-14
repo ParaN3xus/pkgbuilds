@@ -1,0 +1,12 @@
+# One section per automatically tracked package. See
+# https://nvchecker.readthedocs.io/en/latest/usage.html for every source.
+#
+# Only ilspy is tracked: wemeet-16k-page follows Tencent's CDN .deb by hand and
+# xwayland-satellite-pr452 pins a PR commit. Those two are listed in
+# MANUAL_PACKAGES in validate_configs.py instead of here.
+
+[ilspy]
+source = "github"
+github = "icsharpcode/ILSpy"
+use_latest_release = true
+prefix = "v"
