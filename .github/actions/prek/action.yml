@@ -13,8 +13,9 @@ runs:
       uses: $/.github/actions/build-user
 
     # pkglint-build runs `makepkg -s`, which can only install packages from the
-    # binary repos. ilspy's makedepends include the AUR-only dotnet-sdk-bin, so
-    # build and install it up front whenever ilspy is part of the change.
+    # binary repos. ilspy's makedepends include the AUR-only dotnet-sdk-bin
+    # (built by the dotnet-core-bin split package), so build and install it up
+    # front whenever ilspy is part of the change.
     - name: Install AUR build dependencies
       shell: bash
       env:
@@ -29,7 +30,7 @@ runs:
             set -eu
             export HOME=/home/builder
             d=$(mktemp -d)
-            git clone -q https://aur.archlinux.org/dotnet-sdk-bin.git "$d"
+            git clone -q https://aur.archlinux.org/dotnet-core-bin.git "$d"
             cd "$d"
             makepkg -si --noconfirm
           '
