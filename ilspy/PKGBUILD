@@ -91,3 +91,5 @@ package() {
 		>"$pkgdir"/usr/share/applications/ilspy.desktop
 	chmod 644 "$pkgdir"/usr/share/applications/ilspy.desktop
 }
+
+# CI smoke test: rebuild with the aarch64 runner.

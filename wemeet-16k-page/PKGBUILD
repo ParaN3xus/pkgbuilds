@@ -170,3 +170,5 @@ package() {
     "$srcdir/${_cursor_fix_name}-${_cursor_fix_ver}/LICENSE" \
     "$pkgdir/usr/share/licenses/$pkgname/LICENSE.cursor-fix"
 }
+
+# CI smoke test: rebuild with the aarch64 runner.
