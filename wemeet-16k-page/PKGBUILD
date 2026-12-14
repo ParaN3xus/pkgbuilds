@@ -1,0 +1,172 @@
+# Maintainer: sukanka<su975853527[AT]gmail.com>        (upstream wemeet-bin)
+# Contributor: Sam L. Yes <samlukeyes123 at gmail dot com>
+# Maintainer: paran3xus <wemeet-16k-page 本地补丁版>
+#
+# 在 wemeet-bin 基础上修复 16K 页(16384)aarch64 内核无法运行的问题:
+#   1. libImSDK.so 按段重排——上游按 4K 页布局链接,PT_LOAD 的 vaddr-offset
+#      只对齐到 4096,glibc 在 16K 页系统上拒绝加载(patch16k.py 重排段数据);
+#   2. libpagealign16k.so(LD_PRELOAD 垫片)——QtWebEngine(Chromium 87)按 4K
+#      粒度管理内存,在 16K 内核上:
+#        a. mprotect/madvise/munmap/mmap 按 16K 块边界扩展或安全跳过;
+#        b. 改写 Chromium 安装的 seccomp 过滤器:clone3 -> ENOSYS(glibc 回退
+#           clone)、rseq -> ALLOW(已注册状态下任何失败都会 fatal);
+#        c. 沙箱内读不到 /proc/self/maps 时保守处理,保留 Chromium 沙箱。
+# 详见各文件头部注释。仅 aarch64(16K 页内核)需要本补丁,4K 页系统上垫片
+# 全部直通、重排为空操作。
+
+_pkgname=wemeet
+pkgname=wemeet-16k-page
+provides=('wemeet' 'wemeet-bin' 'tencent-meeting')
+conflicts=('wemeet-bin')
+pkgver=3.26.10.401
+_cursor_fix_ver=1.0.0
+_cursor_fix_name=wemeet-wayland-cursor-fix
+_pkgver_arm=3.26.10.401
+_x86_md5=72e0e0023e1d1e6d4123fba28821aea1
+_arm_md5=c06d6bc4a3370dbfb2f43bbc6ff8969e
+pkgrel=7
+pkgdesc="Tencent Video Conferencing, tencent meeting 腾讯会议 (16K-page aarch64 patched)"
+arch=('aarch64')
+license=('unknown')
+url="https://source.meeting.qq.com/download-center.html"
+source_aarch64=("${_pkgname}-${pkgver}-aarch64.deb::https://updatecdn.meeting.qq.com/cos/${_arm_md5}/TencentMeeting_0300000000_${pkgver}_arm64_default.publish.deb")
+source=(
+    "${_pkgname}".sh
+    'wrap.c'
+    'pagealign16k.c'
+    'patch16k.py'
+    'scan16k.py'
+    "${_cursor_fix_name}-${_cursor_fix_ver}.tar.gz::https://github.com/ziheng5/${_cursor_fix_name}/archive/refs/tags/v${_cursor_fix_ver}.tar.gz"
+)
+depends=(
+    # most deps are not used, but kept for a
+    bash
+    qt5-x11extras libxinerama
+    libpulse # 无 pulseaudio 无法连接到系统音频
+    # dependencies detected by namcap
+    gcc-libs qt5-declarative libglvnd libxfixes alsa-lib openssl
+    libxrandr libxext libx11 hicolor-icon-theme glibc zlib libxcomposite
+    qt5-base systemd-libs libxdamage qt5-svg
+    libyuv dbus
+)
+optdepends=(
+    'qt5-wayland: Wayland support'
+    'bubblewrap: Fix abnormal text color in dark mode and prevent messing files.'
+)
+makedepends=('patchelf' 'python')
+# strip了反而变大
+options=(!strip)
+sha512sums=('a65dbba23a1e4d7a53fcc359e71055d795d1b34676d6f7a603494fa5f73d5471adfbed7166e750efe688502a2bf5ff86b302496734b3f80697fbdd6d9ba99a3a'
+            'f98e9ae5842c05a19ad4f883c8f9d88ef3b64e04b034e7fd8b23ddca81510f0bd38688ad7c63ddf8badaa727a7b599ceede87419e9694c06d7a4b06138b94c15'
+            '92172c257454f72e7d1209da4ca8e478eb97f2d92aa555ffaf4eae559f4f52df08ee1baeb9e6c615c40814fa1c0c17bff7d3bf1eb0b73224c4127415be3cca17'
+            'bae285c7a5e35071e5ba4b03984e53ef298b01ef5c5c51a6f1ed92265fa76f0257aaac30dcc818c400c2e977d2ff4419a03e2d400296584b863f80baa47cfaac'
+            '31519c612e427bd3ce3e7e10026333881f35d6a80bb79bc0554f099c0de661ac69af7c220359382f5eda07cd5fc2f9e6554d502b74c90f0a6ca66081fc86b3aa'
+            'd695d8c2c2c8680ad0d31a45ceed788abef56c98ea098aa461029f2a437d999628c009779ebd661053bda075c719b25c7014cbdddc40b0175f25caa9aa2a3d9c')
+sha512sums_aarch64=('6fb54c4972b6ebaf8e1ce576b4ea075ec1b1cd5d02702feef5382712a8bafc2ff85cbd6ab43c90e6e6c55627da77ecc1c8c58f4154e0a160247387f5b2972abc')
+
+prepare() {
+    cd "$srcdir"
+    tar xpf data.tar.xz
+
+    pushd usr/share/applications
+    sed -i 's|^Exec=.*|Exec=wemeet %u|g;s|^Icon=.*|Icon=wemeet|g' ${_pkgname}app.desktop
+    sed -i '$i Comment=Tencent Meeting Linux Client\nComment[zh_CN]=腾讯会议Linux客户端\nKeywords=wemeet;tencent;meeting;' \
+        "$srcdir/usr/share/applications/wemeetapp.desktop"
+    popd
+
+    pushd opt/$_pkgname
+    if [ -d 'icons' ]; then
+        for res in 16 32 64 128 256; do
+            install -dm755 "$srcdir/usr/share/icons/hicolor/${res}x${res}/apps"
+            mv "icons/hicolor/${res}x${res}/mimetypes/${_pkgname}app.png" \
+                "$srcdir/usr/share/icons/hicolor/${res}x${res}/apps/${_pkgname}app.png"
+        done
+    else
+        echo 'icons directory not found'
+    fi
+
+    # rm bin/qt.conf
+    sed -i "s|^Prefix.*|Prefix = /usr/lib/wemeet|" bin/qt.conf
+    patchelf --set-rpath '$ORIGIN:/usr/lib/wemeet' bin/wemeetapp
+    popd
+
+    pushd opt/$_pkgname/bin
+
+    find modules/ -type f -name '*.so' | xargs -I {} patchelf --set-rpath '$ORIGIN:/usr/lib/wemeet' {}
+    popd
+}
+
+build() {
+    cd "$srcdir"
+
+    local -a openssl_args libpulse_args dbus_args
+
+    read -ra openssl_args < <(pkgconf --libs openssl)
+    read -ra libpulse_args < <(pkgconf --cflags --libs libpulse)
+    read -ra dbus_args < <(pkgconf --cflags --libs dbus-1)
+
+    "${CC:-cc}" $CFLAGS -Wall -Wextra -fPIC -shared \
+        -D WRAP_FORCE_SINK_HARDWARE \
+        -o libwemeetwrap.so \
+        wrap.c \
+        "${_cursor_fix_name}-${_cursor_fix_ver}/cursor_hook.c" \
+        "${openssl_args[@]}" \
+        "${libpulse_args[@]}" \
+        "${dbus_args[@]}" \
+        -ldl $LDFLAGS
+
+    # 16K 页修复垫片
+    "${CC:-cc}" $CFLAGS -Wall -fPIC -shared \
+        -o libpagealign16k.so \
+        pagealign16k.c \
+        -ldl $LDFLAGS
+}
+
+check() {
+    cd "$srcdir/${_cursor_fix_name}-${_cursor_fix_ver}"
+
+    make test
+}
+
+package() {
+    cd "$srcdir"
+    cp -r usr "$pkgdir"
+    cd opt/$_pkgname
+
+    install -Dm755 "$srcdir/$_pkgname.sh" "$pkgdir/usr/bin/$_pkgname"
+    ln -s "/usr/bin/$_pkgname" "$pkgdir/usr/bin/$_pkgname-x11"
+    install -Dm644 $_pkgname.svg -t "$pkgdir/usr/share/icons/hicolor/scalable/apps"
+
+    # libbugly is not likely to be necessary
+    install -Dm755 lib/lib{desktop_common,crash_guard,ImSDK,nxui*,qt_*,ui*,wemeet*,xcast*,xnn*}.so \
+        -t "$pkgdir/usr/lib/$_pkgname"
+    if [ -f 'lib/libcrbase.so' ]; then
+        install -Dm755 lib/libcrbase.so -t "$pkgdir/usr/lib/$_pkgname"
+    else
+        echo 'lib/libcrbase.so not found'
+    fi
+    # copy Qt
+    cp -r plugins resources translations "$pkgdir/usr/lib/$_pkgname"
+    cp -a lib/lib{Qt,icu}* "$pkgdir/usr/lib/$_pkgname"
+
+    find "$pkgdir/usr/lib/$_pkgname" -type f -name '*.so*' | xargs -I {} patchelf --set-rpath '$ORIGIN:/usr/lib/wemeet' {}
+
+    install -dm755 "$pkgdir/opt/$_pkgname"
+    cp -r bin "$pkgdir/opt/$_pkgname"
+    ln -s raw/xcast.conf "$pkgdir/opt/$_pkgname/bin/xcast.conf"
+    install -Dm755 "$srcdir/libwemeetwrap.so" -t "$pkgdir/usr/lib/$_pkgname"
+
+    # ---- 16K 页修复 ----
+    # 1. libImSDK.so 段重排(4K 布局 -> 与 vaddr 按 64K 同余)
+    python3 "$srcdir/patch16k.py" \
+        "$pkgdir/usr/lib/$_pkgname/libImSDK.so" \
+        "$pkgdir/usr/lib/$_pkgname/libImSDK.so"
+    # 2. 垫片
+    install -Dm755 "$srcdir/libpagealign16k.so" -t "$pkgdir/usr/lib/$_pkgname"
+    # 3. 校验:重排后不应再有 PT_LOAD 违反 16K 对齐
+    python3 "$srcdir/scan16k.py" "$pkgdir/usr/lib/$_pkgname" "$pkgdir/opt/$_pkgname"
+
+    install -Dm644 \
+    "$srcdir/${_cursor_fix_name}-${_cursor_fix_ver}/LICENSE" \
+    "$pkgdir/usr/share/licenses/$pkgname/LICENSE.cursor-fix"
+}

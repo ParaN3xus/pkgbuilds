@@ -1,0 +1,1780 @@
+diff --git a/src/server/clientside.rs b/src/server/clientside.rs
+index f361297..ec94fc0 100644
+--- a/src/server/clientside.rs
++++ b/src/server/clientside.rs
+@@ -191,6 +191,8 @@ delegate_noop!(MyWorld: ZwpTabletManagerV2);
+ delegate_noop!(MyWorld: XdgActivationV1);
+ delegate_noop!(MyWorld: ZxdgDecorationManagerV1);
+ delegate_noop!(MyWorld: WpFractionalScaleManagerV1);
++delegate_noop!(MyWorld: wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
++delegate_noop!(MyWorld: wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
+ delegate_noop!(MyWorld: ZwpPrimarySelectionDeviceManagerV1);
+ delegate_noop!(MyWorld: WlSubsurface);
+ delegate_noop!(MyWorld: WpLinuxDrmSyncobjManagerV1);
+diff --git a/src/server/cursor_shape.rs b/src/server/cursor_shape.rs
+new file mode 100644
+index 0000000..2ae182c
+--- /dev/null
++++ b/src/server/cursor_shape.rs
+@@ -0,0 +1,193 @@
++//! Named X cursors forwarded as `wp_cursor_shape_v1` shapes.
++//!
++//! Xwayland only ever gives the compositor a cursor *image*, drawn at whatever
++//! size the X client picked. Many X clients ignore the DPI and draw the nominal
++//! size, which then has to be upscaled on a HiDPI output and looks blurry.
++//!
++//! The X server does know which cursor it is, though: libXcursor registers the
++//! theme name of every cursor it loads (`XFixesSetCursorName`), and XFixes
++//! reports the name of the displayed cursor whenever it changes. When that name
++//! has a cursor-shape equivalent, the compositor is asked for the shape instead,
++//! and draws it from its own theme at the output's real scale. Unnamed cursors
++//! (custom images, animation frames) keep using the image.
++//!
++//! The name arrives on the X connection and the image on the Wayland one, in no
++//! guaranteed order. Each pointer therefore remembers the last cursor Xwayland
++//! set on it, and the decision between shape and image is re-made whenever
++//! either side changes; the later of the two always wins.
++
++use hecs::Entity;
++use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
++
++/// X cursor names and their cursor-shape equivalents.
++///
++/// Covers the CSS names (which cursor themes also ship under their own names)
++/// and the traditional X names, following the aliases cursor themes and
++/// toolkits use for the same images. Names whose image differs between themes
++/// (`dnd-*`, `circle`, the mirrored `right_ptr`) are left to the image.
++const X_CURSOR_SHAPES: &[(&str, Shape)] = &[
++    ("default", Shape::Default),
++    ("left_ptr", Shape::Default),
++    ("arrow", Shape::Default),
++    ("top_left_arrow", Shape::Default),
++    ("context-menu", Shape::ContextMenu),
++    ("help", Shape::Help),
++    ("question_arrow", Shape::Help),
++    ("whats_this", Shape::Help),
++    ("left_ptr_help", Shape::Help),
++    ("pointer", Shape::Pointer),
++    ("hand", Shape::Pointer),
++    ("hand1", Shape::Pointer),
++    ("hand2", Shape::Pointer),
++    ("pointing_hand", Shape::Pointer),
++    ("progress", Shape::Progress),
++    ("left_ptr_watch", Shape::Progress),
++    ("half-busy", Shape::Progress),
++    ("wait", Shape::Wait),
++    ("watch", Shape::Wait),
++    ("clock", Shape::Wait),
++    ("cell", Shape::Cell),
++    ("plus", Shape::Cell),
++    ("crosshair", Shape::Crosshair),
++    ("cross", Shape::Crosshair),
++    ("tcross", Shape::Crosshair),
++    ("text", Shape::Text),
++    ("xterm", Shape::Text),
++    ("ibeam", Shape::Text),
++    ("vertical-text", Shape::VerticalText),
++    ("alias", Shape::Alias),
++    ("link", Shape::Alias),
++    ("copy", Shape::Copy),
++    ("move", Shape::Move),
++    ("fleur", Shape::Move),
++    ("size_all", Shape::Move),
++    ("no-drop", Shape::NoDrop),
++    ("not-allowed", Shape::NotAllowed),
++    ("forbidden", Shape::NotAllowed),
++    ("crossed_circle", Shape::NotAllowed),
++    ("grab", Shape::Grab),
++    ("openhand", Shape::Grab),
++    ("grabbing", Shape::Grabbing),
++    ("closedhand", Shape::Grabbing),
++    ("e-resize", Shape::EResize),
++    ("right_side", Shape::EResize),
++    ("n-resize", Shape::NResize),
++    ("top_side", Shape::NResize),
++    ("ne-resize", Shape::NeResize),
++    ("top_right_corner", Shape::NeResize),
++    ("nw-resize", Shape::NwResize),
++    ("top_left_corner", Shape::NwResize),
++    ("s-resize", Shape::SResize),
++    ("bottom_side", Shape::SResize),
++    ("se-resize", Shape::SeResize),
++    ("bottom_right_corner", Shape::SeResize),
++    ("sw-resize", Shape::SwResize),
++    ("bottom_left_corner", Shape::SwResize),
++    ("w-resize", Shape::WResize),
++    ("left_side", Shape::WResize),
++    ("ew-resize", Shape::EwResize),
++    ("sb_h_double_arrow", Shape::EwResize),
++    ("h_double_arrow", Shape::EwResize),
++    ("size_hor", Shape::EwResize),
++    ("ns-resize", Shape::NsResize),
++    ("sb_v_double_arrow", Shape::NsResize),
++    ("v_double_arrow", Shape::NsResize),
++    ("size_ver", Shape::NsResize),
++    ("nesw-resize", Shape::NeswResize),
++    ("fd_double_arrow", Shape::NeswResize),
++    ("size_bdiag", Shape::NeswResize),
++    ("nwse-resize", Shape::NwseResize),
++    ("bd_double_arrow", Shape::NwseResize),
++    ("size_fdiag", Shape::NwseResize),
++    ("col-resize", Shape::ColResize),
++    ("split_h", Shape::ColResize),
++    ("row-resize", Shape::RowResize),
++    ("split_v", Shape::RowResize),
++    ("all-scroll", Shape::AllScroll),
++    ("zoom-in", Shape::ZoomIn),
++    ("zoom-out", Shape::ZoomOut),
++];
++
++/// The cursor-shape equivalent of an X cursor name.
++pub(crate) fn shape_for_x_cursor_name(name: &str) -> Option<Shape> {
++    X_CURSOR_SHAPES
++        .iter()
++        .find(|(known, _)| *known == name)
++        .map(|(_, shape)| *shape)
++}
++
++/// Every X cursor name that has a cursor-shape equivalent.
++pub(crate) fn known_x_cursor_names() -> impl Iterator<Item = &'static str> + Clone {
++    X_CURSOR_SHAPES.iter().map(|(name, _)| *name)
++}
++
++/// What the compositor was last told for a pointer.
++#[derive(Copy, Clone, Debug, PartialEq)]
++pub(super) enum SentCursor {
++    Hidden,
++    Shape(Shape),
++    Image {
++        surface: Entity,
++        hotspot: (i32, i32),
++    },
++}
++
++/// The cursor Xwayland last set on a pointer, and what was forwarded for it.
++#[derive(Copy, Clone, Debug, PartialEq)]
++pub(super) struct PointerCursor {
++    pub serial: u32,
++    /// The cursor surface, or `None` when Xwayland hid the cursor.
++    pub surface: Option<Entity>,
++    /// Hotspot in logical coordinates, as it would be forwarded with the image.
++    pub hotspot: (i32, i32),
++    pub sent: Option<(u32, SentCursor)>,
++}
++
++impl PointerCursor {
++    /// What to send for this cursor, given the shape of the X cursor currently
++    /// displayed and whether the compositor supports cursor shapes.
++    pub fn wanted(&self, shape: Option<Shape>, can_shape: bool) -> SentCursor {
++        match (self.surface, shape) {
++            (None, _) => SentCursor::Hidden,
++            (Some(_), Some(shape)) if can_shape => SentCursor::Shape(shape),
++            (Some(surface), _) => SentCursor::Image {
++                surface,
++                hotspot: self.hotspot,
++            },
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn x_and_css_names_map_to_the_same_shape() {
++        assert_eq!(shape_for_x_cursor_name("left_ptr"), Some(Shape::Default));
++        assert_eq!(shape_for_x_cursor_name("default"), Some(Shape::Default));
++        assert_eq!(shape_for_x_cursor_name("xterm"), Some(Shape::Text));
++        assert_eq!(shape_for_x_cursor_name("text"), Some(Shape::Text));
++        assert_eq!(shape_for_x_cursor_name("hand2"), Some(Shape::Pointer));
++        assert_eq!(shape_for_x_cursor_name("watch"), Some(Shape::Wait));
++        assert_eq!(
++            shape_for_x_cursor_name("sb_h_double_arrow"),
++            Some(Shape::EwResize)
++        );
++        assert_eq!(
++            shape_for_x_cursor_name("sb_v_double_arrow"),
++            Some(Shape::NsResize)
++        );
++        assert_eq!(
++            shape_for_x_cursor_name("top_left_corner"),
++            Some(Shape::NwResize)
++        );
++    }
++
++    #[test]
++    fn unknown_names_keep_the_image() {
++        assert_eq!(shape_for_x_cursor_name(""), None);
++        assert_eq!(shape_for_x_cursor_name("my-custom-crosshair"), None);
++        assert_eq!(shape_for_x_cursor_name("right_ptr"), None);
++    }
++}
+diff --git a/src/server/dispatch.rs b/src/server/dispatch.rs
+index 2978ff5..8f92dd3 100644
+--- a/src/server/dispatch.rs
++++ b/src/server/dispatch.rs
+@@ -1,9 +1,11 @@
+ use super::*;
++use cursor_shape::{PointerCursor, SentCursor};
+ use hecs::{CommandBuffer, DynamicBundle};
+ use log::{debug, error, trace, warn};
+ use macros::simple_event_shunt;
+ use std::sync::{Arc, OnceLock};
+ use wayland_client::globals::Global;
++use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
+ use wayland_protocols::{
+     wp::{
+         fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1,
+@@ -65,6 +67,155 @@ use wayland_server::{
+     },
+ };
+ 
++impl<S: X11Selection> InnerServerState<S> {
++    /// Record that Xwayland uses `surface` as a cursor image and return the
++    /// hotspot to forward, in logical coordinates.
++    ///
++    /// The image is not attached yet (Xwayland attaches it right after
++    /// `set_cursor`), so this uses the factor the surface's last image needed;
++    /// `WlSurface::Attach` corrects it once the new image's size is known.
++    fn mark_cursor_surface(
++        &mut self,
++        surface: Option<Entity>,
++        owner: event::CursorOwner,
++        serial: u32,
++        hotspot_x: i32,
++        hotspot_y: i32,
++    ) -> (i32, i32) {
++        let Some(surface) = surface else {
++            return (hotspot_x, hotspot_y);
++        };
++        let scale = self.global_scale;
++        let factor = self
++            .world
++            .get::<&event::CursorSurface>(surface)
++            .ok()
++            .filter(|cursor| cursor.scale == scale)
++            .map_or(scale, |cursor| cursor.factor);
++        let cursor = event::CursorSurface {
++            scale,
++            owner,
++            serial,
++            hotspot: (hotspot_x, hotspot_y),
++            factor,
++        };
++        if self.world.insert(surface, (cursor,)).is_err() {
++            return (hotspot_x, hotspot_y);
++        }
++        cursor.logical_hotspot()
++    }
++
++    /// Record the name of the X cursor now displayed (from XFixes) and resend
++    /// the cursor of every pointer whose shape/image choice it changes.
++    pub(crate) fn set_x_cursor_name(&mut self, name: Option<&str>) {
++        let shape = name.and_then(cursor_shape::shape_for_x_cursor_name);
++        debug!("x cursor name {name:?} -> shape {shape:?}");
++        if shape == self.x_cursor_shape {
++            return;
++        }
++        self.x_cursor_shape = shape;
++        let pointers: Vec<Entity> = self
++            .world
++            .query::<&PointerCursor>()
++            .iter()
++            .map(|(entity, _)| entity)
++            .collect();
++        for pointer in pointers {
++            self.apply_pointer_cursor(pointer);
++        }
++    }
++
++    /// Send the compositor what the X cursor of `pointer` should look like: a
++    /// cursor shape when the displayed X cursor has a known name and the
++    /// compositor supports shapes, otherwise Xwayland's image.
++    fn apply_pointer_cursor(&self, pointer: Entity) {
++        let Ok(mut cursor) = self.world.get::<&mut PointerCursor>(pointer) else {
++            return;
++        };
++        let device = self.world.get::<&WpCursorShapeDeviceV1>(pointer).ok();
++        let wanted = cursor.wanted(self.x_cursor_shape, device.is_some());
++        if cursor.sent == Some((cursor.serial, wanted)) {
++            return;
++        }
++        let Ok(c_pointer) = self.world.get::<&client::wl_pointer::WlPointer>(pointer) else {
++            return;
++        };
++        match wanted {
++            SentCursor::Hidden => c_pointer.set_cursor(cursor.serial, None, 0, 0),
++            SentCursor::Shape(shape) => device.unwrap().set_shape(cursor.serial, shape),
++            SentCursor::Image { surface, hotspot } => {
++                let Ok(c_surface) = self.world.get::<&client::wl_surface::WlSurface>(surface)
++                else {
++                    return;
++                };
++                c_pointer.set_cursor(cursor.serial, Some(&c_surface), hotspot.0, hotspot.1);
++            }
++        }
++        cursor.sent = Some((cursor.serial, wanted));
++    }
++
++    /// Size a cursor surface's viewport for the image being attached, and
++    /// re-send `set_cursor` if the hotspot forwarded earlier assumed the wrong
++    /// factor.
++    fn update_cursor_image(&self, surface: Entity, buffer: Option<&WlBuffer>) {
++        let Ok(mut cursor) = self.world.get::<&mut event::CursorSurface>(surface) else {
++            return;
++        };
++        let size = buffer.and_then(|b| {
++            let entity: Entity = b.data().copied()?;
++            self.world
++                .get::<&event::BufferSize>(entity)
++                .ok()
++                .map(|s| *s)
++        });
++        let sent_hotspot = cursor.logical_hotspot();
++        if let Some(size) = size {
++            cursor.factor =
++                event::CursorSurface::factor_for(cursor.scale, event::cursor_base_size(), size);
++        }
++
++        let viewport = self.world.get::<&WpViewport>(surface).unwrap();
++        match size.and_then(|size| cursor.destination(size)) {
++            Some((width, height)) => viewport.set_destination(width, height),
++            None => viewport.set_destination(-1, -1),
++        }
++
++        let hotspot = cursor.logical_hotspot();
++        if hotspot == sent_hotspot {
++            return;
++        }
++        let c_surface = self
++            .world
++            .get::<&client::wl_surface::WlSurface>(surface)
++            .unwrap();
++        match cursor.owner {
++            event::CursorOwner::Pointer(pointer) => {
++                drop(c_surface);
++                drop(viewport);
++                drop(cursor);
++                let still_current = self
++                    .world
++                    .get::<&mut PointerCursor>(pointer)
++                    .ok()
++                    .filter(|current| current.surface == Some(surface))
++                    .map(|mut current| current.hotspot = hotspot)
++                    .is_some();
++                if still_current {
++                    self.apply_pointer_cursor(pointer);
++                }
++            }
++            event::CursorOwner::TabletTool(tool) => {
++                if let Ok(tool) = self
++                    .world
++                    .get::<&c_tablet::zwp_tablet_tool_v2::ZwpTabletToolV2>(tool)
++                {
++                    tool.set_cursor(cursor.serial, Some(&c_surface), hotspot.0, hotspot.1);
++                }
++            }
++        }
++    }
++}
++
+ // noop
+ impl<S: X11Selection> Dispatch<WlCallback, ()> for InnerServerState<S> {
+     fn request(
+@@ -105,6 +256,9 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
+                 if buffer.is_none() {
+                     trace!("xwayland attached null buffer to {client:?}");
+                 }
++                if data.has::<event::CursorSurface>() {
++                    state.update_cursor_image(*entity, buffer.as_ref());
++                }
+                 let buffer = buffer.as_ref().map(|b| {
+                     let entity: Entity = b.data().copied().unwrap();
+                     state
+@@ -427,7 +581,10 @@ impl<S: X11Selection> Dispatch<WlShmPool, client::wl_shm_pool::WlShmPool> for In
+                     entity,
+                 );
+                 let server = data_init.init(id, entity);
+-                state.world.spawn_at(entity, (client, server));
++                state.world.spawn_at(
++                    entity,
++                    (client, server, event::BufferSize { width, height }),
++                );
+             }
+             Request::<WlShmPool>::Resize { size } => {
+                 c_pool.resize(size);
+@@ -482,23 +639,38 @@ impl<S: X11Selection> Dispatch<WlPointer, Entity> for InnerServerState<S> {
+                 hotspot_y,
+                 surface,
+             } => {
+-                let c_pointer = state
++                let surface_entity: Option<Entity> = surface.and_then(|s| s.data().copied());
++                let hotspot = state.mark_cursor_surface(
++                    surface_entity,
++                    event::CursorOwner::Pointer(*entity),
++                    serial,
++                    hotspot_x,
++                    hotspot_y,
++                );
++                let sent = state
+                     .world
+-                    .get::<&client::wl_pointer::WlPointer>(*entity)
+-                    .unwrap();
+-
+-                let c_surface = surface.and_then(|s| {
+-                    let e = s.data().copied()?;
+-                    Some(
+-                        state
+-                            .world
+-                            .get::<&client::wl_surface::WlSurface>(e)
+-                            .unwrap(),
++                    .get::<&PointerCursor>(*entity)
++                    .ok()
++                    .and_then(|cursor| cursor.sent);
++                state
++                    .world
++                    .insert_one(
++                        *entity,
++                        PointerCursor {
++                            serial,
++                            surface: surface_entity,
++                            hotspot,
++                            sent,
++                        },
+                     )
+-                });
+-                c_pointer.set_cursor(serial, c_surface.as_deref(), hotspot_x, hotspot_y);
++                    .unwrap();
++                state.apply_pointer_cursor(*entity);
+             }
+             Request::<WlPointer>::Release => {
++                if let Ok(device) = state.world.remove_one::<WpCursorShapeDeviceV1>(*entity) {
++                    device.destroy();
++                }
++                let _ = state.world.remove_one::<PointerCursor>(*entity);
+                 let (client, _) = state
+                     .world
+                     .remove::<(client::wl_pointer::WlPointer, WlPointer)>(*entity)
+@@ -575,8 +747,15 @@ impl<S: X11Selection> Dispatch<WlSeat, Entity> for InnerServerState<S> {
+                         .unwrap()
+                         .get_pointer(&state.qh, *entity)
+                 };
++                let shape_device = state
++                    .cursor_shape_manager
++                    .as_ref()
++                    .map(|manager| manager.get_pointer(&client, &state.qh, ()));
+                 let server = data_init.init(id, *entity);
+                 state.world.insert(*entity, (client, server)).unwrap();
++                if let Some(device) = shape_device {
++                    state.world.insert_one(*entity, device).unwrap();
++                }
+             }
+             Request::<WlSeat>::GetKeyboard { id } => {
+                 let client = {
+@@ -758,7 +937,10 @@ impl<S: X11Selection>
+                     entity,
+                 );
+                 let server = data_init.init(buffer_id, entity);
+-                state.world.spawn_at(entity, (client, server));
++                state.world.spawn_at(
++                    entity,
++                    (client, server, event::BufferSize { width, height }),
++                );
+             }
+             Add {
+                 fd,
+@@ -1282,6 +1464,19 @@ impl<S: X11Selection> Dispatch<s_tablet::zwp_tablet_tool_v2::ZwpTabletToolV2, En
+                 hotspot_y,
+             } => {
+                 let surf_key: Option<Entity> = surface.map(|s| s.data().copied().unwrap());
++                // Release the tool borrow so the surface can be marked as a cursor.
++                drop(client);
++                let (hotspot_x, hotspot_y) = state.mark_cursor_surface(
++                    surf_key,
++                    event::CursorOwner::TabletTool(*entity),
++                    serial,
++                    hotspot_x,
++                    hotspot_y,
++                );
++                let client = state
++                    .world
++                    .get::<&c_tablet::zwp_tablet_tool_v2::ZwpTabletToolV2>(*entity)
++                    .unwrap();
+                 let c_surface = surf_key.map(|key| {
+                     state
+                         .world
+diff --git a/src/server/event.rs b/src/server/event.rs
+index 179a719..6b1d698 100644
+--- a/src/server/event.rs
++++ b/src/server/event.rs
+@@ -57,6 +57,96 @@ pub(super) struct TrueFractionalScale(pub(super) f64);
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+ pub(super) struct EnteredOutputs(pub(super) Vec<Entity>);
+ 
++/// Pixel size of a buffer, recorded when Xwayland creates it.
++#[derive(Copy, Clone, Debug, PartialEq, Eq)]
++pub(super) struct BufferSize {
++    pub width: i32,
++    pub height: i32,
++}
++
++/// Nominal cursor size in logical pixels: `XCURSOR_SIZE`, or libXcursor's
++/// default of 24.
++pub(super) fn cursor_base_size() -> i32 {
++    static SIZE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
++    *SIZE.get_or_init(|| {
++        std::env::var("XCURSOR_SIZE")
++            .ok()
++            .and_then(|size| size.trim().parse().ok())
++            .filter(|&size: &i32| size > 0)
++            .unwrap_or(24)
++    })
++}
++
++/// The object a cursor surface was set on.
++#[derive(Copy, Clone, Debug, PartialEq, Eq)]
++pub(super) enum CursorOwner {
++    Pointer(Entity),
++    TabletTool(Entity),
++}
++
++/// A surface Xwayland has handed to `wl_pointer.set_cursor` or
++/// `zwp_tablet_tool_v2.set_cursor`.
++///
++/// X clients that follow `Xft.dpi` draw their cursors scaled by the same factor
++/// as their windows, and those cursors have to be shrunk back to logical size
++/// like the windows are (with a viewport). Clients that ignore the DPI, or read
++/// a fixed `XCURSOR_SIZE`, draw the nominal size instead, and shrinking those
++/// makes them tiny. Both can happen inside one application (a GTK part and a
++/// self-drawn part, e.g. the Unity editor), so the factor is chosen per cursor
++/// image: `scale` or 1, whichever brings the image closer to the nominal size.
++///
++/// Xwayland sends `set_cursor` before it attaches the image, so the hotspot is
++/// first forwarded with the factor used last and sent again, corrected, when
++/// the image turns out to need the other one.
++#[derive(Copy, Clone, Debug, PartialEq)]
++pub(super) struct CursorSurface {
++    /// X-side scale when the cursor was set.
++    pub scale: f64,
++    pub owner: CursorOwner,
++    pub serial: u32,
++    /// Hotspot in X pixels, as Xwayland sent it.
++    pub hotspot: (i32, i32),
++    /// Factor the forwarded hotspot and viewport are currently divided by.
++    pub factor: f64,
++}
++
++impl CursorSurface {
++    /// Divide by `scale` or by 1, whichever lands closer to `base` in ratio
++    /// terms. Ties go to `scale`, i.e. to trusting the DPI.
++    pub fn factor_for(scale: f64, base: i32, size: BufferSize) -> f64 {
++        let longest = size.width.max(size.height);
++        if scale == 1.0 || longest <= 0 || base <= 0 {
++            return 1.0;
++        }
++        let distance = |factor: f64| (longest as f64 / factor / base as f64).ln().abs();
++        if distance(scale) <= distance(1.0) {
++            scale
++        } else {
++            1.0
++        }
++    }
++
++    /// Viewport destination for an image of `size` X pixels, or `None` to
++    /// leave the viewport unset when nothing is scaled.
++    pub fn destination(&self, size: BufferSize) -> Option<(i32, i32)> {
++        if self.factor == 1.0 || size.width <= 0 || size.height <= 0 {
++            return None;
++        }
++        Some((
++            ((size.width as f64 / self.factor).round() as i32).max(1),
++            ((size.height as f64 / self.factor).round() as i32).max(1),
++        ))
++    }
++
++    /// The hotspot in logical coordinates under the current factor.
++    pub fn logical_hotspot(&self) -> (i32, i32) {
++        (
++            (self.hotspot.0 as f64 / self.factor).round() as i32,
++            (self.hotspot.1 as f64 / self.factor).round() as i32,
++        )
++    }
++}
++
+ #[derive(hecs::Bundle)]
+ pub(super) struct SurfaceBundle {
+     pub(super) client: client::wl_surface::WlSurface,
+diff --git a/src/server/mod.rs b/src/server/mod.rs
+index 98cf97f..a89d7a5 100644
+--- a/src/server/mod.rs
++++ b/src/server/mod.rs
+@@ -1,4 +1,5 @@
+ mod clientside;
++pub(crate) mod cursor_shape;
+ mod decoration;
+ mod dispatch;
+ mod event;
+@@ -34,6 +35,9 @@ use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1
+ use wayland_protocols::xdg::shell::client::xdg_positioner::ConstraintAdjustment;
+ use wayland_protocols::{
+     wp::{
++        cursor_shape::v1::client::{
++            wp_cursor_shape_device_v1::Shape, wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
++        },
+         fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+         linux_dmabuf::zv1::{client as c_dmabuf, server as s_dmabuf},
+         linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1,
+@@ -503,6 +507,10 @@ pub struct InnerServerState<S: X11Selection> {
+     pub(crate) global_scale: f64,
+     pub(crate) compositor_scaling: bool,
+     pub(crate) base_scale_override: Option<f64>,
++    cursor_shape_manager: Option<WpCursorShapeManagerV1>,
++    /// Cursor-shape equivalent of the X cursor currently displayed, from its
++    /// XFixes name. `None` when it has no name or no equivalent.
++    x_cursor_shape: Option<Shape>,
+ }
+ 
+ impl<S: X11Selection> ServerState<NoConnection<S>> {
+@@ -566,6 +574,13 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
+             .bind::<ZxdgDecorationManagerV1, _, _>(&qh, 1..=1, ())
+             .ok();
+ 
++        let cursor_shape_manager = global_list
++            .bind::<WpCursorShapeManagerV1, _, _>(&qh, 1..=1, ())
++            .inspect_err(|e| {
++                warn!("Couldn't bind cursor shape manager: {e}. X cursors will be sent as images.")
++            })
++            .ok();
++
+         let selection_states = selection::SelectionStates::new(&global_list, &qh);
+ 
+         dh.create_global::<InnerServerState<S>, XwaylandShellV1, _>(1, ());
+@@ -619,6 +634,8 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
+                 .and_then(|v| v.parse::<f64>().ok())
+                 .filter(|f| f.is_finite())
+                 .map(|f| f.clamp(1.0, 8.0)),
++            cursor_shape_manager,
++            x_cursor_shape: None,
+             decoration_manager,
+             world,
+         };
+diff --git a/src/server/tests.rs b/src/server/tests.rs
+index ab0ab70..4a3dce3 100644
+--- a/src/server/tests.rs
++++ b/src/server/tests.rs
+@@ -159,6 +159,68 @@ impl Compositor {
+     }
+ }
+ 
++impl Compositor {
++    /// A new surface set as the cursor of `pointer`; see [`Self::set_cursor_on`].
++    fn set_cursor(
++        &self,
++        pointer: &TestObject<WlPointer>,
++        width: i32,
++        height: i32,
++        hotspot: (i32, i32),
++    ) -> TestObject<WlSurface> {
++        let surface = TestObject::<WlSurface>::from_request(
++            &self.compositor.obj,
++            Req::<WlCompositor>::CreateSurface {},
++        );
++        self.set_cursor_on(pointer, &surface, width, height, hotspot);
++        surface
++    }
++
++    /// Set `surface` as the cursor of `pointer` with the given hotspot (in X
++    /// pixels), then attach a `width`x`height` shm buffer and commit, in the
++    /// order Xwayland sends these requests.
++    fn set_cursor_on(
++        &self,
++        pointer: &TestObject<WlPointer>,
++        surface: &TestObject<WlSurface>,
++        width: i32,
++        height: i32,
++        hotspot: (i32, i32),
++    ) {
++        let fd = unsafe { BorrowedFd::borrow_raw(0) };
++        let pool = TestObject::<WlShmPool>::from_request(
++            &self.shm.obj,
++            Req::<WlShm>::CreatePool { fd, size: 1024 },
++        );
++        let buffer = TestObject::<WlBuffer>::from_request(
++            &pool.obj,
++            Req::<WlShmPool>::CreateBuffer {
++                offset: 0,
++                width,
++                height,
++                stride: 1,
++                format: WEnum::Value(Format::Argb8888),
++            },
++        );
++        pointer
++            .send_request(Req::<WlPointer>::SetCursor {
++                serial: 0,
++                surface: Some(surface.obj.clone()),
++                hotspot_x: hotspot.0,
++                hotspot_y: hotspot.1,
++            })
++            .unwrap();
++        surface
++            .send_request(Req::<WlSurface>::Attach {
++                buffer: Some(buffer.obj.clone()),
++                x: 0,
++                y: 0,
++            })
++            .unwrap();
++        surface.send_request(Req::<WlSurface>::Commit).unwrap();
++    }
++}
++
+ #[derive(Debug, Default)]
+ struct WindowData {
+     mapped: bool,
+@@ -4463,3 +4525,277 @@ fn surface_destroy_with_active_input_region() {
+ 
+     assert!(f.testwl.get_surface_data(id).is_none());
+ }
++
++/// See Pointer::handle_event for an explanation.
++#[test]
++fn popup_pointer_motion_workaround() {}
++
++fn cursor_viewport(f: &TestFixture<FakeXConnection>) -> (i32, i32) {
++    let id = f
++        .testwl
++        .last_created_surface_id()
++        .expect("cursor surface was not created");
++    let data = f
++        .testwl
++        .get_surface_data(id)
++        .expect("missing cursor surface");
++    let viewport = data
++        .viewport
++        .as_ref()
++        .expect("cursor surface has no viewport");
++    (viewport.width, viewport.height)
++}
++
++fn scaled_cursor_fixture() -> (
++    TestFixture<FakeXConnection>,
++    Compositor,
++    TestObject<WlPointer>,
++) {
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    let pointer =
++        TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
++    let (_, output) = f.new_output(0, 0);
++    output.scale(2);
++    output.done();
++    f.run();
++    f.run();
++    (f, comp, pointer)
++}
++
++// X clients that follow Xft.dpi draw cursors at the same scale as their
++// windows, so a 2x cursor image on a 2x output is shown at the nominal
++// logical size and its hotspot is halved too.
++#[test]
++fn scaled_output_cursor_is_shown_at_logical_size() {
++    let (mut f, comp, pointer) = scaled_cursor_fixture();
++    let base = super::event::cursor_base_size();
++
++    comp.set_cursor(&pointer, base * 2, base * 2, (10, 21));
++    f.run();
++
++    assert_eq!(cursor_viewport(&f), (base, base));
++    assert_eq!(f.testwl.cursor_hotspot(), Some((5, 11)));
++}
++
++// A client that ignores the DPI (e.g. the self-drawn part of the Unity editor)
++// sends a nominal-size image. Halving it would make it tiny, so it is left
++// alone, and the hotspot forwarded before the image was known is re-sent.
++#[test]
++fn scaled_output_nominal_size_cursor_is_left_alone() {
++    let (mut f, comp, pointer) = scaled_cursor_fixture();
++    let base = super::event::cursor_base_size();
++
++    comp.set_cursor(&pointer, base, base, (10, 21));
++    f.run();
++
++    assert_eq!(cursor_viewport(&f), (-1, -1));
++    assert_eq!(f.testwl.cursor_hotspot(), Some((10, 21)));
++}
++
++// Both kinds of cursor can alternate on one surface (Xwayland reuses it), and
++// each image gets its own factor.
++#[test]
++fn scaled_output_cursor_factor_follows_each_image() {
++    let (mut f, comp, pointer) = scaled_cursor_fixture();
++    let base = super::event::cursor_base_size();
++
++    let surface = comp.set_cursor(&pointer, base, base, (10, 20));
++    f.run();
++    assert_eq!(cursor_viewport(&f), (-1, -1));
++    assert_eq!(f.testwl.cursor_hotspot(), Some((10, 20)));
++
++    comp.set_cursor_on(&pointer, &surface, base * 2, base * 2, (10, 20));
++    f.run();
++    assert_eq!(cursor_viewport(&f), (base, base));
++    assert_eq!(f.testwl.cursor_hotspot(), Some((5, 10)));
++
++    comp.set_cursor_on(&pointer, &surface, base, base, (10, 20));
++    f.run();
++    assert_eq!(cursor_viewport(&f), (-1, -1));
++    assert_eq!(f.testwl.cursor_hotspot(), Some((10, 20)));
++}
++
++// Fractional scales use the same factor X is given through Xft.dpi, rounding
++// the logical size to whole pixels.
++#[test]
++fn fractional_scale_cursor_is_shown_at_logical_size() {
++    let mut f = TestFixture::new_pre_connect(|testwl| {
++        testwl.enable_fractional_scale();
++    });
++    let comp = f.compositor();
++    let pointer =
++        TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
++    let (_, output) = f.new_output(0, 0);
++    let window = Window::new(1);
++    let (_, surface_id) = f.create_toplevel(&comp, window);
++    let fractional = f
++        .testwl
++        .get_surface_data(surface_id)
++        .unwrap()
++        .fractional
++        .as_ref()
++        .cloned()
++        .expect("No fractional scale for surface");
++    fractional.preferred_scale(180); // 1.5 scale
++    f.testwl.move_surface_to_output(surface_id, &output);
++    f.run();
++    f.run();
++
++    let base = super::event::cursor_base_size();
++    let size = (base as f64 * 1.5) as i32;
++    comp.set_cursor(&pointer, size, size, (9, 3));
++    f.run();
++
++    assert_eq!(cursor_viewport(&f), (base, base));
++    assert_eq!(f.testwl.cursor_hotspot(), Some((6, 2)));
++}
++
++// Without scaling the cursor passes through untouched.
++#[test]
++fn unscaled_cursor_is_left_alone() {
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    let pointer =
++        TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
++    f.new_output(0, 0);
++    f.run();
++
++    comp.set_cursor(&pointer, 48, 48, (10, 21));
++    f.run();
++
++    assert_eq!(cursor_viewport(&f), (-1, -1));
++    assert_eq!(f.testwl.cursor_hotspot(), Some((10, 21)));
++}
++
++#[test]
++fn cursor_factor_picks_the_size_closer_to_nominal() {
++    use super::event::{BufferSize, CursorSurface};
++    let size = |px| BufferSize {
++        width: px,
++        height: px,
++    };
++    // Nominal size: left alone. DPI-scaled size: divided.
++    assert_eq!(CursorSurface::factor_for(2.0, 24, size(24)), 1.0);
++    assert_eq!(CursorSurface::factor_for(2.0, 24, size(48)), 2.0);
++    assert_eq!(CursorSurface::factor_for(1.8, 24, size(24)), 1.0);
++    // 24 × 1.8 ≈ 43, which themes round to their 40 or 48 px images.
++    assert_eq!(CursorSurface::factor_for(1.8, 24, size(40)), 1.8);
++    assert_eq!(CursorSurface::factor_for(1.8, 24, size(48)), 1.8);
++    // The boundary is the geometric midpoint, 24 × √2 ≈ 34 at 2x.
++    assert_eq!(CursorSurface::factor_for(2.0, 24, size(32)), 1.0);
++    assert_eq!(CursorSurface::factor_for(2.0, 24, size(36)), 2.0);
++    // Nothing to do at 1x or without an image.
++    assert_eq!(CursorSurface::factor_for(1.0, 24, size(48)), 1.0);
++    assert_eq!(CursorSurface::factor_for(2.0, 24, size(0)), 1.0);
++}
++
++mod cursor_shapes {
++    use super::*;
++    use testwl::PointerCursorRequest;
++    use wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::Shape;
++
++    fn fixture(
++        cursor_shape: bool,
++    ) -> (
++        TestFixture<FakeXConnection>,
++        Compositor,
++        TestObject<WlPointer>,
++    ) {
++        let mut f = TestFixture::new_pre_connect(|testwl| {
++            if cursor_shape {
++                testwl.enable_cursor_shape();
++            }
++        });
++        let comp = f.compositor();
++        let pointer =
++            TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
++        f.new_output(0, 0);
++        f.run();
++        (f, comp, pointer)
++    }
++
++    fn cursor_surface(f: &TestFixture<FakeXConnection>) -> PointerCursorRequest {
++        PointerCursorRequest::Surface(f.testwl.last_created_surface_id().unwrap())
++    }
++
++    // A cursor XFixes knows by name is drawn by the compositor from its own
++    // theme, instead of from Xwayland's image.
++    #[test]
++    fn named_x_cursor_is_forwarded_as_shape() {
++        let (mut f, comp, pointer) = fixture(true);
++        f.satellite.set_x_cursor_name(Some("xterm"));
++        comp.set_cursor(&pointer, 24, 24, (12, 12));
++        f.run();
++
++        assert_eq!(
++            f.testwl.pointer_cursor(),
++            Some(PointerCursorRequest::Shape(Shape::Text))
++        );
++    }
++
++    // The name arrives on the X connection and the image on the Wayland one, in
++    // either order; whichever comes last decides.
++    #[test]
++    fn name_arriving_after_the_image_switches_between_shape_and_image() {
++        let (mut f, comp, pointer) = fixture(true);
++        comp.set_cursor(&pointer, 24, 24, (5, 1));
++        f.run();
++        assert_eq!(f.testwl.pointer_cursor(), Some(cursor_surface(&f)));
++
++        f.satellite.set_x_cursor_name(Some("left_ptr"));
++        f.run();
++        assert_eq!(
++            f.testwl.pointer_cursor(),
++            Some(PointerCursorRequest::Shape(Shape::Default))
++        );
++
++        // An unnamed cursor (a custom image) goes back to the image, with the
++        // hotspot Xwayland gave for it.
++        f.satellite.set_x_cursor_name(None);
++        f.run();
++        assert_eq!(f.testwl.pointer_cursor(), Some(cursor_surface(&f)));
++        assert_eq!(f.testwl.cursor_hotspot(), Some((5, 1)));
++    }
++
++    #[test]
++    fn unknown_name_keeps_the_image() {
++        let (mut f, comp, pointer) = fixture(true);
++        f.satellite.set_x_cursor_name(Some("my-custom-crosshair"));
++        comp.set_cursor(&pointer, 24, 24, (12, 12));
++        f.run();
++
++        assert_eq!(f.testwl.pointer_cursor(), Some(cursor_surface(&f)));
++    }
++
++    #[test]
++    fn without_cursor_shape_support_the_image_is_used() {
++        let (mut f, comp, pointer) = fixture(false);
++        f.satellite.set_x_cursor_name(Some("xterm"));
++        comp.set_cursor(&pointer, 24, 24, (12, 12));
++        f.run();
++
++        assert_eq!(f.testwl.pointer_cursor(), Some(cursor_surface(&f)));
++        assert_eq!(f.testwl.cursor_hotspot(), Some((12, 12)));
++    }
++
++    #[test]
++    fn hidden_cursor_stays_hidden_whatever_its_name() {
++        let (mut f, comp, pointer) = fixture(true);
++        f.satellite.set_x_cursor_name(Some("left_ptr"));
++        comp.set_cursor(&pointer, 24, 24, (5, 1));
++        f.run();
++        pointer
++            .send_request(Req::<WlPointer>::SetCursor {
++                serial: 0,
++                surface: None,
++                hotspot_x: 0,
++                hotspot_y: 0,
++            })
++            .unwrap();
++        f.run();
++
++        assert_eq!(
++            f.testwl.pointer_cursor(),
++            Some(PointerCursorRequest::Hidden)
++        );
++    }
++}
+diff --git a/src/xstate/cursor_theme.rs b/src/xstate/cursor_theme.rs
+new file mode 100644
+index 0000000..2b46c75
+--- /dev/null
++++ b/src/xstate/cursor_theme.rs
+@@ -0,0 +1,405 @@
++//! Recognizing unnamed X cursors by their image.
++//!
++//! libXcursor names every cursor it loads by name, but toolkits that read the
++//! theme themselves and create the cursor from the image do not: Chromium (and
++//! with it Electron apps such as Discord) and GLFW (Minecraft and other LWJGL
++//! games) both do this. Their cursors are still the theme's images, pixel for
++//! pixel, so hashing the images of the cursors we can forward as shapes lets
++//! such an unnamed cursor be matched back to its name.
++//!
++//! Themes are looked up the way libXcursor does (`XCURSOR_PATH`, `Inherits`),
++//! for every theme a client is likely to use: `XCURSOR_THEME`, the
++//! `Xcursor.theme` resource, GTK's `gtk-cursor-theme-name` (which Chromium
++//! follows) and `default`. Every image of every size and animation frame is
++//! indexed, so the size the client chose does not matter.
++
++use log::{debug, warn};
++use std::collections::hash_map::{DefaultHasher, Entry};
++use std::collections::{HashMap, HashSet};
++use std::hash::{Hash, Hasher};
++use std::path::{Path, PathBuf};
++
++const XCURSOR_MAGIC: &[u8; 4] = b"Xcur";
++const XCURSOR_IMAGE_TYPE: u32 = 0xfffd_0002;
++/// Guard against runaway `Inherits` chains.
++const MAX_INHERIT_DEPTH: usize = 8;
++/// Largest image indexed; cursor themes top out well below this.
++const MAX_IMAGE_SIDE: u32 = 512;
++
++/// Hash of a cursor image as XFixes reports it: its size and its ARGB pixels.
++pub(super) fn image_hash(width: u32, height: u32, pixels: &[u32]) -> u64 {
++    let mut hasher = DefaultHasher::new();
++    width.hash(&mut hasher);
++    height.hash(&mut hasher);
++    pixels.hash(&mut hasher);
++    hasher.finish()
++}
++
++/// Cursor names by image hash.
++#[derive(Default)]
++pub(super) struct CursorImageIndex {
++    /// `None` marks an image shared by names of different shapes, which cannot
++    /// be told apart.
++    names: HashMap<u64, Option<&'static str>>,
++}
++
++impl CursorImageIndex {
++    /// Index the images of `names` in each of `themes`.
++    ///
++    /// `same_cursor(a, b)` says whether two names stand for the same cursor,
++    /// so an image that several aliases share is not reported as ambiguous.
++    pub fn build(
++        themes: &[String],
++        names: impl Iterator<Item = &'static str> + Clone,
++        search_path: &[PathBuf],
++        same_cursor: impl Fn(&str, &str) -> bool,
++    ) -> Self {
++        let mut index = Self::default();
++        // Aliases are usually symlinks to one file: parse each file once, but
++        // record the image hashes under every name that leads to it.
++        let mut hashes_by_file: HashMap<PathBuf, Vec<u64>> = HashMap::new();
++        let mut indexed = HashSet::new();
++        for theme in themes {
++            for name in names.clone() {
++                let Some(path) = find_cursor_file(search_path, theme, name) else {
++                    continue;
++                };
++                let Ok(canonical) = path.canonicalize() else {
++                    continue;
++                };
++                if !indexed.insert((canonical.clone(), name)) {
++                    continue;
++                }
++                let hashes =
++                    hashes_by_file
++                        .entry(canonical)
++                        .or_insert_with_key(|file| match std::fs::read(file) {
++                            Ok(data) => parse_xcursor_images(&data)
++                                .iter()
++                                .map(|(width, height, pixels)| image_hash(*width, *height, pixels))
++                                .collect(),
++                            Err(err) => {
++                                warn!("could not read cursor {}: {err}", file.display());
++                                Vec::new()
++                            }
++                        });
++                for hash in hashes.iter() {
++                    index.insert(*hash, name, &same_cursor);
++                }
++            }
++        }
++        debug!(
++            "indexed {} cursor images from themes {themes:?}",
++            index.names.len()
++        );
++        index
++    }
++
++    fn insert(&mut self, hash: u64, name: &'static str, same_cursor: impl Fn(&str, &str) -> bool) {
++        match self.names.entry(hash) {
++            Entry::Vacant(entry) => {
++                entry.insert(Some(name));
++            }
++            Entry::Occupied(mut entry) => {
++                if let Some(existing) = *entry.get() {
++                    if !same_cursor(existing, name) {
++                        entry.insert(None);
++                    }
++                }
++            }
++        }
++    }
++
++    /// The name of the cursor with this image, if it is known and unambiguous.
++    pub fn lookup(&self, hash: u64) -> Option<&'static str> {
++        self.names.get(&hash).copied().flatten()
++    }
++}
++
++/// Themes a client may take its cursors from, most likely first.
++pub(super) fn candidate_themes(resources: &str) -> Vec<String> {
++    let mut themes = Vec::new();
++    let mut push = |theme: Option<String>| {
++        if let Some(theme) = theme.map(|t| t.trim().to_owned()) {
++            if !theme.is_empty() && !themes.contains(&theme) {
++                themes.push(theme);
++            }
++        }
++    };
++    push(std::env::var("XCURSOR_THEME").ok());
++    push(xresource(resources, "Xcursor.theme"));
++    for gtk in ["gtk-3.0", "gtk-4.0"] {
++        push(
++            config_home()
++                .map(|dir| dir.join(gtk).join("settings.ini"))
++                .and_then(|path| std::fs::read_to_string(path).ok())
++                .and_then(|ini| ini_value(&ini, "gtk-cursor-theme-name")),
++        );
++    }
++    push(Some("default".to_owned()));
++    themes
++}
++
++/// The directories libXcursor searches for themes.
++pub(super) fn search_path() -> Vec<PathBuf> {
++    if let Ok(path) = std::env::var("XCURSOR_PATH") {
++        return path
++            .split(':')
++            .filter(|dir| !dir.is_empty())
++            .map(expand_home)
++            .collect();
++    }
++    let mut dirs = Vec::new();
++    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME")
++        .map(PathBuf::from)
++        .or_else(|| home().map(|home| home.join(".local/share")))
++    {
++        dirs.push(data_home.join("icons"));
++    }
++    if let Some(home) = home() {
++        dirs.push(home.join(".icons"));
++    }
++    let data_dirs = std::env::var("XDG_DATA_DIRS")
++        .ok()
++        .filter(|dirs| !dirs.is_empty())
++        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_owned());
++    dirs.extend(
++        data_dirs
++            .split(':')
++            .filter(|dir| !dir.is_empty())
++            .map(|dir| Path::new(dir).join("icons")),
++    );
++    dirs.push(PathBuf::from("/usr/share/pixmaps"));
++    dirs
++}
++
++/// The file for cursor `name` in `theme`, following `Inherits`.
++fn find_cursor_file(search_path: &[PathBuf], theme: &str, name: &str) -> Option<PathBuf> {
++    let mut visited = HashSet::new();
++    find_cursor_file_in(search_path, theme, name, 0, &mut visited)
++}
++
++fn find_cursor_file_in(
++    search_path: &[PathBuf],
++    theme: &str,
++    name: &str,
++    depth: usize,
++    visited: &mut HashSet<String>,
++) -> Option<PathBuf> {
++    if depth > MAX_INHERIT_DEPTH || !visited.insert(theme.to_owned()) {
++        return None;
++    }
++    for dir in search_path {
++        let path = dir.join(theme).join("cursors").join(name);
++        if path.is_file() {
++            return Some(path);
++        }
++    }
++    for dir in search_path {
++        let Ok(index) = std::fs::read_to_string(dir.join(theme).join("index.theme")) else {
++            continue;
++        };
++        let Some(inherits) = ini_value(&index, "Inherits") else {
++            continue;
++        };
++        for parent in inherits.split([',', ';']).map(str::trim) {
++            if parent.is_empty() {
++                continue;
++            }
++            if let Some(path) = find_cursor_file_in(search_path, parent, name, depth + 1, visited) {
++                return Some(path);
++            }
++        }
++    }
++    None
++}
++
++/// The images in an Xcursor file, as (width, height, ARGB pixels).
++pub(super) fn parse_xcursor_images(data: &[u8]) -> Vec<(u32, u32, Vec<u32>)> {
++    let u32_at = |offset: usize| -> Option<u32> {
++        data.get(offset..offset + 4)
++            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
++    };
++    let mut images = Vec::new();
++    if data.get(0..4) != Some(XCURSOR_MAGIC) {
++        return images;
++    }
++    let (Some(header), Some(ntoc)) = (u32_at(4), u32_at(12)) else {
++        return images;
++    };
++    for entry in 0..ntoc as usize {
++        let toc = header as usize + entry * 12;
++        let (Some(kind), Some(position)) = (u32_at(toc), u32_at(toc + 8)) else {
++            break;
++        };
++        if kind != XCURSOR_IMAGE_TYPE {
++            continue;
++        }
++        // Chunk: header size, type, subtype, version, width, height, xhot,
++        // yhot, delay, then the pixels.
++        let chunk = position as usize;
++        let (Some(chunk_header), Some(width), Some(height)) =
++            (u32_at(chunk), u32_at(chunk + 16), u32_at(chunk + 20))
++        else {
++            continue;
++        };
++        if width == 0 || height == 0 || width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
++            continue;
++        }
++        let start = chunk + chunk_header as usize;
++        let len = (width * height) as usize * 4;
++        let Some(bytes) = data.get(start..start + len) else {
++            continue;
++        };
++        let pixels = bytes
++            .chunks_exact(4)
++            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
++            .collect();
++        images.push((width, height, pixels));
++    }
++    images
++}
++
++/// Value of `key` in an X resource database string.
++fn xresource(resources: &str, key: &str) -> Option<String> {
++    resources.lines().find_map(|line| {
++        let (k, v) = line.split_once(':')?;
++        (k.trim() == key).then(|| v.trim().to_owned())
++    })
++}
++
++/// Value of `key` in an ini-style file (any section).
++fn ini_value(ini: &str, key: &str) -> Option<String> {
++    ini.lines().find_map(|line| {
++        let (k, v) = line.split_once('=')?;
++        (k.trim() == key).then(|| v.trim().trim_matches('"').to_owned())
++    })
++}
++
++fn home() -> Option<PathBuf> {
++    std::env::var_os("HOME").map(PathBuf::from)
++}
++
++fn config_home() -> Option<PathBuf> {
++    std::env::var_os("XDG_CONFIG_HOME")
++        .map(PathBuf::from)
++        .or_else(|| home().map(|home| home.join(".config")))
++}
++
++fn expand_home(dir: &str) -> PathBuf {
++    match (dir.strip_prefix("~/"), home()) {
++        (Some(rest), Some(home)) => home.join(rest),
++        _ => PathBuf::from(dir),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// An Xcursor file holding the given images (width, height, pixels).
++    fn xcursor_file(images: &[(u32, u32, Vec<u32>)]) -> Vec<u8> {
++        let header = 16u32;
++        let toc_len = 12 * images.len() as u32;
++        let mut out = Vec::new();
++        out.extend_from_slice(XCURSOR_MAGIC);
++        for v in [header, 0x1_0000, images.len() as u32] {
++            out.extend_from_slice(&v.to_le_bytes());
++        }
++        let mut position = header + toc_len;
++        let mut chunks = Vec::new();
++        for (width, height, pixels) in images {
++            for v in [XCURSOR_IMAGE_TYPE, *width, position] {
++                out.extend_from_slice(&v.to_le_bytes());
++            }
++            let mut chunk = Vec::new();
++            for v in [36, XCURSOR_IMAGE_TYPE, *width, 1, *width, *height, 0, 0, 0] {
++                chunk.extend_from_slice(&u32::to_le_bytes(v));
++            }
++            for p in pixels {
++                chunk.extend_from_slice(&p.to_le_bytes());
++            }
++            position += chunk.len() as u32;
++            chunks.push(chunk);
++        }
++        for chunk in chunks {
++            out.extend_from_slice(&chunk);
++        }
++        out
++    }
++
++    fn image(side: u32, seed: u32) -> (u32, u32, Vec<u32>) {
++        (side, side, (0..side * side).map(|i| i ^ seed).collect())
++    }
++
++    #[test]
++    fn parses_every_image_in_an_xcursor_file() {
++        let images = vec![image(2, 1), image(3, 2)];
++        assert_eq!(parse_xcursor_images(&xcursor_file(&images)), images);
++        assert!(parse_xcursor_images(b"not a cursor").is_empty());
++    }
++
++    #[test]
++    fn indexes_theme_images_following_inherits() {
++        let dir =
++            std::env::temp_dir().join(format!("satellite-cursor-theme-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        let base = dir.join("base/cursors");
++        std::fs::create_dir_all(&base).unwrap();
++        std::fs::create_dir_all(dir.join("child")).unwrap();
++        std::fs::write(
++            dir.join("child/index.theme"),
++            "[Icon Theme]\nInherits=base\n",
++        )
++        .unwrap();
++        let hand = vec![image(2, 7), image(4, 7)];
++        let arrow = vec![image(2, 9)];
++        std::fs::write(base.join("hand2"), xcursor_file(&hand)).unwrap();
++        std::os::unix::fs::symlink("hand2", base.join("pointer")).unwrap();
++        std::fs::write(base.join("left_ptr"), xcursor_file(&arrow)).unwrap();
++
++        let names = ["hand2", "pointer", "left_ptr", "xterm"];
++        let index = CursorImageIndex::build(
++            &["child".to_owned()],
++            names.iter().copied(),
++            &[dir.clone()],
++            |a, b| (a == "hand2" || a == "pointer") && (b == "hand2" || b == "pointer"),
++        );
++        std::fs::remove_dir_all(&dir).unwrap();
++
++        for (w, h, pixels) in &hand {
++            assert!(matches!(
++                index.lookup(image_hash(*w, *h, pixels)),
++                Some("hand2" | "pointer")
++            ));
++        }
++        let (w, h, pixels) = &arrow[0];
++        assert_eq!(index.lookup(image_hash(*w, *h, pixels)), Some("left_ptr"));
++        let (w, h, pixels) = image(2, 123);
++        assert_eq!(index.lookup(image_hash(w, h, &pixels)), None);
++    }
++
++    #[test]
++    fn an_image_shared_by_different_cursors_is_ambiguous() {
++        let mut index = CursorImageIndex::default();
++        index.insert(1, "left_ptr", |a, b| a == b);
++        index.insert(1, "xterm", |a, b| a == b);
++        assert_eq!(index.lookup(1), None);
++    }
++
++    #[test]
++    fn reads_theme_names_from_resources_and_ini() {
++        assert_eq!(
++            xresource("Xft.dpi:\t96\nXcursor.theme:\tBreeze\n", "Xcursor.theme").as_deref(),
++            Some("Breeze")
++        );
++        assert_eq!(
++            ini_value(
++                "[Settings]\ngtk-cursor-theme-name=Adwaita\n",
++                "gtk-cursor-theme-name"
++            )
++            .as_deref(),
++            Some("Adwaita")
++        );
++    }
++}
+diff --git a/src/xstate/mod.rs b/src/xstate/mod.rs
+index 9ce433d..327339a 100644
+--- a/src/xstate/mod.rs
++++ b/src/xstate/mod.rs
+@@ -1,3 +1,4 @@
++mod cursor_theme;
+ mod settings;
+ use settings::Settings;
+ mod selection;
+@@ -111,6 +112,17 @@ pub struct XState {
+     selection_state: SelectionState,
+     settings: Settings,
+     max_req_bytes: usize,
++    /// Cursor names already looked up, by atom.
++    cursor_names: HashMap<u32, String>,
++    /// Name of the cursor displayed at startup, handed to the server on the
++    /// first event pass (XFixes only reports later changes).
++    initial_cursor_name: Option<Option<String>>,
++    /// Theme cursor images by hash. Reading the themes takes a noticeable
++    /// moment, so it is built on a background thread started at startup;
++    /// unnamed cursors keep their image until it is ready.
++    cursor_image_index: std::sync::Arc<std::sync::OnceLock<cursor_theme::CursorImageIndex>>,
++    /// Names recognized from the images of unnamed cursors, by XFixes serial.
++    recognized_cursors: HashMap<u32, Option<&'static str>>,
+ }
+ 
+ impl XState {
+@@ -163,10 +175,10 @@ impl XState {
+             })
+             .unwrap();
+ 
+-        // negotiate xfixes version
++        // negotiate xfixes version (2 for cursor names)
+         let reply = connection
+             .wait_for_reply(connection.send_request(&xcb::xfixes::QueryVersion {
+-                client_major_version: 1,
++                client_major_version: 2,
+                 client_minor_version: 0,
+             }))
+             .unwrap();
+@@ -202,6 +214,7 @@ impl XState {
+                     | SelectionEventMask::SELECTION_CLIENT_CLOSE,
+             })
+             .unwrap();
++        let mut initial_cursor_name = None;
+         {
+             // Setup default cursor theme
+             let ctx = CursorContext::new(&connection, screen).unwrap();
+@@ -212,6 +225,26 @@ impl XState {
+                     value_list: &[x::Cw::Cursor(left_ptr)],
+                 })
+                 .unwrap();
++            // xcb-cursor does not name what it loads (libXcursor does); name it
++            // so it can be forwarded as a cursor shape like any themed cursor.
++            if reply.major_version() >= 2 {
++                connection.send_request(&xcb::xfixes::SetCursorName {
++                    cursor: left_ptr,
++                    name: b"left_ptr",
++                });
++                // Report the name of the displayed cursor whenever it changes.
++                connection
++                    .send_and_check_request(&xcb::xfixes::SelectCursorInput {
++                        window: root,
++                        event_mask: xcb::xfixes::CursorNotifyMask::DISPLAY_CURSOR,
++                    })
++                    .unwrap();
++                initial_cursor_name = connection
++                    .wait_for_reply(connection.send_request(&xcb::xfixes::GetCursorImageAndName {}))
++                    .ok()
++                    .map(|reply| reply.name().to_utf8().into_owned())
++                    .map(|name| (!name.is_empty()).then_some(name));
++            }
+         }
+ 
+         let wm_window = connection.generate_id();
+@@ -231,7 +264,12 @@ impl XState {
+             selection_state,
+             settings,
+             max_req_bytes,
++            cursor_names: HashMap::new(),
++            initial_cursor_name,
++            cursor_image_index: Default::default(),
++            recognized_cursors: HashMap::new(),
+         };
++        r.start_cursor_image_index();
+         r.create_ewmh_window();
+         r.set_xsettings_owner();
+         r.update_global_scale(1.0);
+@@ -346,6 +384,11 @@ impl XState {
+         }
+ 
+         let mut handled = false;
++
++        if let Some(name) = self.initial_cursor_name.take() {
++            server_state.set_x_cursor_name(name.as_deref());
++        }
++
+         let mut ignored_windows = Vec::new();
+         while let Some(event) = self.connection.poll_for_event().unwrap() {
+             handled = true;
+@@ -521,6 +564,13 @@ impl XState {
+                     self.handle_client_message(e, server_state);
+                 }
+                 xcb::Event::X(x::Event::MappingNotify(_)) => {}
++                xcb::Event::XFixes(xcb::xfixes::Event::CursorNotify(e)) => {
++                    let name = match self.cursor_name(e.name()) {
++                        Some(name) => Some(name),
++                        None => self.recognize_cursor(e.cursor_serial()).map(str::to_owned),
++                    };
++                    server_state.set_x_cursor_name(name.as_deref());
++                }
+                 xcb::Event::RandR(xcb::randr::Event::Notify(e))
+                     if matches!(e.u(), xcb::randr::NotifyData::Rc(_)) =>
+                 {
+@@ -536,6 +586,99 @@ impl XState {
+         handled
+     }
+ 
++    /// The XFixes name of a cursor, `None` for an unnamed one.
++    fn cursor_name(&mut self, atom: x::Atom) -> Option<String> {
++        if atom == x::ATOM_NONE {
++            return None;
++        }
++        let connection = &self.connection;
++        Some(
++            self.cursor_names
++                .entry(atom.resource_id())
++                .or_insert_with(|| get_atom_name(connection, atom))
++                .clone(),
++        )
++    }
++
++    /// Name an unnamed cursor by matching its image against the cursor themes
++    /// (see `cursor_theme`).
++    fn recognize_cursor(&mut self, serial: u32) -> Option<&'static str> {
++        /// Bound on remembered cursors; animated cursors create new ones.
++        const MAX_RECOGNIZED: usize = 4096;
++
++        if let Some(name) = self.recognized_cursors.get(&serial) {
++            return *name;
++        }
++        // Not ready yet: keep the image, and try again when this cursor is
++        // displayed next.
++        let index = self.cursor_image_index.clone();
++        let index = index.get()?;
++        let reply = self
++            .connection
++            .wait_for_reply(
++                self.connection
++                    .send_request(&xcb::xfixes::GetCursorImage {}),
++            )
++            .ok()?;
++        // The cursor may have changed again since the event was sent; a later
++        // event covers the new one.
++        if reply.cursor_serial() != serial {
++            return None;
++        }
++        let hash = cursor_theme::image_hash(
++            reply.width().into(),
++            reply.height().into(),
++            reply.cursor_image(),
++        );
++        let name = index.lookup(hash);
++        debug!("unnamed cursor {serial} recognized as {name:?}");
++        if self.recognized_cursors.len() >= MAX_RECOGNIZED {
++            self.recognized_cursors.clear();
++        }
++        self.recognized_cursors.insert(serial, name);
++        name
++    }
++
++    fn start_cursor_image_index(&self) {
++        let themes = cursor_theme::candidate_themes(&self.resource_manager_string());
++        let index = self.cursor_image_index.clone();
++        let spawned = std::thread::Builder::new()
++            .name("cursor-theme-index".into())
++            .spawn(move || {
++                let search_path = cursor_theme::search_path();
++                let built = cursor_theme::CursorImageIndex::build(
++                    &themes,
++                    crate::server::cursor_shape::known_x_cursor_names(),
++                    &search_path,
++                    |a, b| {
++                        let shape = crate::server::cursor_shape::shape_for_x_cursor_name;
++                        shape(a) == shape(b)
++                    },
++                );
++                let _ = index.set(built);
++            });
++        if let Err(err) = spawned {
++            warn!("could not start the cursor theme index: {err}");
++        }
++    }
++
++    /// The root window's RESOURCE_MANAGER string (empty if unset).
++    fn resource_manager_string(&self) -> String {
++        self.connection
++            .wait_for_reply(self.connection.send_request(&x::GetProperty {
++                delete: false,
++                window: self.root,
++                property: self.atoms.resource_manager,
++                r#type: x::ATOM_STRING,
++                long_offset: 0,
++                long_length: u32::MAX,
++            }))
++            .ok()
++            .filter(|reply| reply.r#type() == x::ATOM_STRING)
++            .map(|reply| String::from_utf8_lossy(reply.value::<u8>()).into_owned())
++            .unwrap_or_default()
++    }
++
+     fn handle_client_message(
+         &self,
+         e: x::ClientMessageEvent,
+diff --git a/testwl/src/lib.rs b/testwl/src/lib.rs
+index 5ce82a2..e15d5dc 100644
+--- a/testwl/src/lib.rs
++++ b/testwl/src/lib.rs
+@@ -13,6 +13,10 @@ use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection
+ use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1;
+ use wayland_protocols::{
+     wp::{
++        cursor_shape::v1::server::{
++            wp_cursor_shape_device_v1::{self, WpCursorShapeDeviceV1},
++            wp_cursor_shape_manager_v1::{self, WpCursorShapeManagerV1},
++        },
+         fractional_scale::v1::server::{
+             wp_fractional_scale_manager_v1::{self, WpFractionalScaleManagerV1},
+             wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+@@ -263,6 +267,17 @@ pub struct LockedPointer {
+ struct PointerState {
+     pointer: WlPointer,
+     locked: Option<LockedPointer>,
++    cursor_hotspot: Option<(i32, i32)>,
++    cursor: Option<PointerCursorRequest>,
++}
++
++/// The last cursor request for the pointer, from either `wl_pointer.set_cursor`
++/// or `wp_cursor_shape_device_v1.set_shape`.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum PointerCursorRequest {
++    Hidden,
++    Surface(SurfaceId),
++    Shape(wp_cursor_shape_device_v1::Shape),
+ }
+ 
+ struct State {
+@@ -670,6 +685,24 @@ impl Server {
+         self.state.pointer.as_ref().map(|p| &p.pointer).unwrap()
+     }
+ 
++    /// The last cursor request for the pointer.
++    #[track_caller]
++    pub fn pointer_cursor(&self) -> Option<PointerCursorRequest> {
++        self.state.pointer.as_ref().unwrap().cursor.clone()
++    }
++
++    pub fn enable_cursor_shape(&mut self) {
++        self.dh
++            .create_global::<State, WpCursorShapeManagerV1, _>(1, ());
++        self.display.flush_clients().unwrap();
++    }
++
++    /// Hotspot of the last `wl_pointer.set_cursor` request.
++    #[track_caller]
++    pub fn cursor_hotspot(&self) -> Option<(i32, i32)> {
++        self.state.pointer.as_ref().unwrap().cursor_hotspot
++    }
++
+     #[track_caller]
+     pub fn locked_pointer(&self) -> Option<&LockedPointer> {
+         self.state.pointer.as_ref().unwrap().locked.as_ref()
+@@ -1438,6 +1471,8 @@ impl Dispatch<WlSeat, ()> for State {
+                 state.pointer = Some(PointerState {
+                     pointer: data_init.init(id, ()),
+                     locked: None,
++                    cursor_hotspot: None,
++                    cursor: None,
+                 });
+             }
+             wl_seat::Request::GetKeyboard { id } => {
+@@ -1466,7 +1501,19 @@ impl Dispatch<WlPointer, ()> for State {
+         _: &mut wayland_server::DataInit<'_, Self>,
+     ) {
+         match request {
+-            wl_pointer::Request::SetCursor { surface, .. } => {
++            wl_pointer::Request::SetCursor {
++                surface,
++                hotspot_x,
++                hotspot_y,
++                ..
++            } => {
++                if let Some(pointer) = state.pointer.as_mut() {
++                    pointer.cursor_hotspot = Some((hotspot_x, hotspot_y));
++                    pointer.cursor = Some(match &surface {
++                        Some(surface) => PointerCursorRequest::Surface(SurfaceId::from(surface)),
++                        None => PointerCursorRequest::Hidden,
++                    });
++                }
+                 if let Some(surface) = surface {
+                     let data = state.surfaces.get_mut(&SurfaceId::from(&surface)).unwrap();
+ 
+@@ -2484,6 +2531,54 @@ impl Dispatch<WpViewport, SurfaceId> for State {
+     }
+ }
+ 
++simple_global_dispatch!(WpCursorShapeManagerV1);
++
++impl Dispatch<WpCursorShapeManagerV1, ()> for State {
++    fn request(
++        _: &mut Self,
++        _: &Client,
++        _: &WpCursorShapeManagerV1,
++        request: <WpCursorShapeManagerV1 as Resource>::Request,
++        _: &(),
++        _: &DisplayHandle,
++        data_init: &mut wayland_server::DataInit<'_, Self>,
++    ) {
++        match request {
++            wp_cursor_shape_manager_v1::Request::GetPointer {
++                cursor_shape_device,
++                ..
++            } => {
++                data_init.init(cursor_shape_device, ());
++            }
++            wp_cursor_shape_manager_v1::Request::Destroy => {}
++            other => todo!("unhandled cursor shape manager request: {other:?}"),
++        }
++    }
++}
++
++impl Dispatch<WpCursorShapeDeviceV1, ()> for State {
++    fn request(
++        state: &mut Self,
++        _: &Client,
++        _: &WpCursorShapeDeviceV1,
++        request: <WpCursorShapeDeviceV1 as Resource>::Request,
++        _: &(),
++        _: &DisplayHandle,
++        _: &mut wayland_server::DataInit<'_, Self>,
++    ) {
++        match request {
++            wp_cursor_shape_device_v1::Request::SetShape { shape, .. } => {
++                let shape = shape.into_result().expect("invalid cursor shape");
++                if let Some(pointer) = state.pointer.as_mut() {
++                    pointer.cursor = Some(PointerCursorRequest::Shape(shape));
++                }
++            }
++            wp_cursor_shape_device_v1::Request::Destroy => {}
++            other => todo!("unhandled cursor shape device request: {other:?}"),
++        }
++    }
++}
++
+ impl Dispatch<WpFractionalScaleManagerV1, ()> for State {
+     fn request(
+         state: &mut Self,

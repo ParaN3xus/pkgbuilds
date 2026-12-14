@@ -1,0 +1,26 @@
+pkgbase = ilspy
+	pkgdesc = .NET assembly browser and decompiler (Avalonia GUI + ilspycmd CLI), built from source
+	pkgver = 11.2
+	pkgrel = 1
+	url = https://github.com/icsharpcode/ILSpy
+	arch = aarch64
+	license = MIT
+	makedepends = dotnet-sdk-bin
+	makedepends = git
+	depends = glibc
+	depends = icu
+	depends = fontconfig
+	depends = freetype2
+	depends = glib2
+	depends = libx11
+	depends = libice
+	depends = libsm
+	depends = wayland
+	depends = dbus
+	options = !lto
+	source = ilspy::git+https://github.com/icsharpcode/ILSpy.git#commit=c86190ef4e24f3137c13a9275316042842d2fada
+	source = gen-version.py
+	sha256sums = SKIP
+	sha256sums = SKIP
+
+pkgname = ilspy

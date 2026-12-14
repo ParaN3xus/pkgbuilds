@@ -1,0 +1,93 @@
+# Maintainer: ParaN3xus
+#
+# ILSpy ships linux-x64, windows and osx-arm64 bundles upstream, but no linux-arm64 build.
+# This PKGBUILD builds the Avalonia GUI and the ilspycmd CLI from source for aarch64.
+#
+# Notes on the build:
+#  - upstream's BuildTools/*.ps1 are invoked by the project files (version stamping, .resx
+#    sorting). PowerShell is not required here: gen-version.py produces
+#    ICSharpCode.Decompiler/Properties/DecompilerVersionInfo.cs exactly like
+#    update-assemblyinfo.ps1 does (same base commit, same revision scheme, so the version
+#    comes out as the upstream release version), and a no-op `pwsh` shim in PATH satisfies
+#    the two Exec targets without dirtying the sources.
+#  - global.json pins SDK 11.0.0 (rollForward: major), so .NET 11 SDK is required;
+#    dotnet-sdk-bin provides dotnet-sdk=11.
+#  - upstream restores with locked mode, which rejects the linux-arm64 RID; restore is
+#    unlocked here. The RID lock-file check is CI's, not ours.
+
+pkgname=ilspy
+pkgver=11.2
+pkgrel=1
+pkgdesc=".NET assembly browser and decompiler (Avalonia GUI + ilspycmd CLI), built from source"
+arch=('aarch64')
+url="https://github.com/icsharpcode/ILSpy"
+license=('MIT')
+depends=('glibc' 'icu' 'fontconfig' 'freetype2' 'glib2' 'libx11' 'libice' 'libsm' 'wayland' 'dbus')
+makedepends=('dotnet-sdk-bin' 'git')
+options=('!lto')
+# Commit of the v$pkgver release tag (pinned so the tag can't be re-pointed;
+# pkgreleaser.py updates _commit together with pkgver on version bumps).
+_commit=c86190ef4e24f3137c13a9275316042842d2fada
+source=("$pkgname::git+$url.git#commit=$_commit"
+        'gen-version.py')
+sha256sums=('SKIP'
+            'SKIP')
+
+_rid=linux-arm64
+_targets=("$_rid")
+
+prepare() {
+	cd "$pkgname"
+	# Version stamping that upstream does from PowerShell.
+	python3 "$srcdir/gen-version.py" .
+	# No-op pwsh: DecompilerVersionInfo.cs is already generated above.
+	mkdir -p "$srcdir/pwsh-shim"
+	printf '#!/bin/sh\nexit 0\n' >"$srcdir/pwsh-shim/pwsh"
+	chmod 755 "$srcdir/pwsh-shim/pwsh"
+}
+
+build() {
+	cd "$pkgname"
+
+	export DOTNET_CLI_TELEMETRY_OPTOUT=1
+	export DOTNET_NOLOGO=1
+	export PATH="$srcdir/pwsh-shim:$PATH"
+
+	local flags=(-c Release --self-contained
+		-p:RestoreLockedMode=false
+		-p:CheckSdkVulnerabilities=false
+		-p:DebugType=none)
+
+	local rid
+	for rid in "${_targets[@]}"; do
+		dotnet publish ILSpy/ILSpy.csproj -r "$rid" "${flags[@]}" -o "$srcdir/out-gui-$rid"
+		dotnet publish ICSharpCode.ILSpyCmd/ICSharpCode.ILSpyCmd.csproj -r "$rid" "${flags[@]}" -o "$srcdir/out-cmd-$rid"
+	done
+}
+
+check() {
+	cd "$srcdir"
+	./out-cmd-"$_rid"/ilspycmd --version
+}
+
+package() {
+	cd "$srcdir"
+
+	install -d "$pkgdir"/usr/lib/ilspy "$pkgdir"/usr/lib/ilspycmd "$pkgdir"/usr/bin
+	cp -a out-gui-"${_targets[0]}"/. "$pkgdir"/usr/lib/ilspy/
+	cp -a out-cmd-"${_targets[0]}"/. "$pkgdir"/usr/lib/ilspycmd/
+
+	# Symbols are not needed at runtime (and are ~40 MB).
+	find "$pkgdir" -name '*.pdb' -type f -delete
+	chmod 755 "$pkgdir"/usr/lib/ilspy/ILSpy "$pkgdir"/usr/lib/ilspycmd/ilspycmd
+
+	ln -s /usr/lib/ilspy/ILSpy "$pkgdir"/usr/bin/ilspy
+	ln -s /usr/lib/ilspycmd/ilspycmd "$pkgdir"/usr/bin/ilspycmd
+
+	install -Dm644 "$pkgname/BuildTools/packaging/linux/ilspy.png" \
+		"$pkgdir"/usr/share/icons/hicolor/256x256/apps/ilspy.png
+	install -d "$pkgdir"/usr/share/applications
+	sed 's|/opt/ilspy/|/usr/lib/ilspy/|' "$pkgname/BuildTools/packaging/linux/ilspy.desktop" \
+		>"$pkgdir"/usr/share/applications/ilspy.desktop
+	chmod 644 "$pkgdir"/usr/share/applications/ilspy.desktop
+}

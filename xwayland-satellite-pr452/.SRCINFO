@@ -1,0 +1,23 @@
+pkgbase = xwayland-satellite-pr452
+	pkgdesc = Xwayland outside your Wayland (local PR #452 mixed-DPI + PR #548 fix-cursor build)
+	pkgver = 0.8.3
+	pkgrel = 2.452
+	url = https://github.com/Supreeeme/xwayland-satellite/pull/452
+	arch = aarch64
+	license = MPL-2.0
+	makedepends = cargo
+	makedepends = clang
+	makedepends = pkgconf
+	depends = glibc
+	depends = libgcc
+	depends = libxcb
+	depends = xcb-util-cursor
+	depends = xorg-xwayland
+	provides = xwayland-satellite
+	conflicts = xwayland-satellite
+	source = xwayland-satellite-76f8c55f755b326b47b682dbe3e54da866d2167d.tar.gz::https://codeload.github.com/Supreeeme/xwayland-satellite/tar.gz/76f8c55f755b326b47b682dbe3e54da866d2167d
+	source = fix-cursor-pr548.patch
+	sha256sums = cff91e1f02f802681a5f2a5d002df6850a4000adc5c199b2c20b05d0aaac5ec8
+	sha256sums = 4a113ea7c6af5c6ae5773860c04c7cc7dfbfdbc1a8c71b0e2406252c3be718e6
+
+pkgname = xwayland-satellite-pr452
