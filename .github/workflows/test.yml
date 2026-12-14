@@ -34,6 +34,8 @@ jobs:
       - name: Resolve base
         id: base
         run: |
+          # The mounted workspace is owned by the runner's uid, not root.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           if git rev-parse --verify -q origin/master >/dev/null; then
             echo "ref=origin/master" >> "$GITHUB_OUTPUT"
           else
@@ -65,6 +67,8 @@ jobs:
       - name: Resolve base
         id: base
         run: |
+          # The mounted workspace is owned by the runner's uid, not root.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           if git rev-parse --verify -q origin/master~1 >/dev/null; then
             echo "ref=origin/master~1" >> "$GITHUB_OUTPUT"
           else
